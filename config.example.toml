@@ -1437,8 +1437,12 @@ app_secret = "your-feishu-app-secret"
 # group_chat_history_share = false # Keep group messages not addressed to this bot (requires BotFather privacy mode off)
 #                                   # and attach the ones a session has not seen yet as context-only text when the bot is
 #                                   # next triggered. Messages themselves never trigger a reply. In-memory only; cleared on restart.
+#                                   # The log is shared by all Telegram bots in this process that enable it, and each bot also logs
+#                                   # its own final replies, so bots see each other's answers even if Telegram does not deliver them.
 #                                   # 记录未 @ 本 bot 的群消息（需在 BotFather 关闭 privacy mode），下次被触发时把该会话尚未看到的
 #                                   # 部分作为仅供参考的上下文附上；这些消息本身不会触发回复。仅保存在内存，重启后清空。
+#                                   # 同一进程内开启该选项的 Telegram bot 共用一份记录，且各自记录自己发出的最终回复，
+#                                   # 因此即使 Telegram 不把 bot 消息推给其他 bot，彼此也能看到对方的回答。
 # group_history_max_entries = 50    # Messages kept per group/topic (1–1000) / 每个群或话题保留的消息条数
 # group_history_max_chars = 8000    # Max characters attached per turn, newest first (1–200000) / 每轮附带的最大字符数，优先保留最新
 

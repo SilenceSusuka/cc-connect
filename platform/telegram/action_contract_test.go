@@ -83,7 +83,7 @@ func TestActionJourneyContract(t *testing.T) {
 					if msg.Content != action.content || msg.UserID != "77" || msg.UserName != "actual-clicker" || msg.SessionKey != route.session || msg.ChannelKey != route.channel || msg.Platform != "telegram" || msg.MessageID != "99" || msg.IsPermissionResponse != action.permission {
 						t.Fatalf("wrong action dispatch: %+v", msg)
 					}
-					if got, ok := msg.ReplyCtx.(replyContext); !ok || got != (replyContext{chatID: 1234, threadID: route.thread, messageID: 99}) {
+					if got, ok := msg.ReplyCtx.(replyContext); !ok || got != (replyContext{chatID: 1234, threadID: route.thread, messageID: 99, sessionKey: route.session}) {
 						t.Fatalf("reply context = %#v", msg.ReplyCtx)
 					}
 					if got := f.callbackSnapshot(); !reflect.DeepEqual(got, []string{"answerCallbackQuery", "editMessageText"}) {

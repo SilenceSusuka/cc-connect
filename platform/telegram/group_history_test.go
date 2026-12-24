@@ -2,8 +2,11 @@ package telegram
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,9 +16,28 @@ import (
 
 const testGroupID int64 = -1001
 
+func resetSharedGroupHistory(t *testing.T) {
+	t.Helper()
+	sharedGroupHistoryMu.Lock()
+	sharedGroupHistory = nil
+	sharedGroupHistoryMu.Unlock()
+	t.Cleanup(func() {
+		sharedGroupHistoryMu.Lock()
+		sharedGroupHistory = nil
+		sharedGroupHistoryMu.Unlock()
+	})
+}
+
 func newHistoryPlatform(t *testing.T, opts map[string]any) (*Platform, *[]*core.Message) {
 	t.Helper()
-	base := map[string]any{"token": "123:abc", "allow_from": "7,8,9", "group_chat_history_share": true}
+	resetSharedGroupHistory(t)
+	return newHistoryBot(t, opts, 42, "mybot")
+}
+
+// newHistoryBot adds another bot to the current shared store (no reset).
+func newHistoryBot(t *testing.T, opts map[string]any, id int64, username string) (*Platform, *[]*core.Message) {
+	t.Helper()
+	base := map[string]any{"token": fmt.Sprintf("%d:abc", id), "allow_from": "7,8,9", "group_chat_history_share": true}
 	for k, v := range opts {
 		base[k] = v
 	}
@@ -26,7 +48,7 @@ func newHistoryPlatform(t *testing.T, opts map[string]any) (*Platform, *[]*core.
 	p := pl.(*Platform)
 	p.httpClient = &http.Client{}
 	p.bot = newStubTelegramBot()
-	p.selfUser = &models.User{ID: 42, IsBot: true, Username: "mybot"}
+	p.selfUser = &models.User{ID: id, IsBot: true, FirstName: username, Username: username}
 	var got []*core.Message
 	p.handler = func(_ core.Platform, msg *core.Message) { got = append(got, msg) }
 	return p, &got
@@ -256,6 +278,7 @@ func TestGroupHistoryDisabledByDefault(t *testing.T) {
 }
 
 func TestGroupHistoryOptionValidation(t *testing.T) {
+	resetSharedGroupHistory(t)
 	for _, tc := range []struct {
 		name string
 		opts map[string]any
@@ -280,7 +303,141 @@ func TestGroupHistoryOptionValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if h := pl.(*Platform).groupHistory; h == nil || h.maxEntries != 20 || h.maxChars != defaultGroupHistoryMaxChars {
-		t.Fatalf("unexpected store config: %+v", h)
+	if p := pl.(*Platform); p.groupHistory == nil || p.groupHistory.maxEntries < 20 || p.groupHistoryMaxChars != defaultGroupHistoryMaxChars {
+		t.Fatalf("unexpected store config: %+v / %d", p.groupHistory, p.groupHistoryMaxChars)
+	}
+}
+
+// --- shared store across bots in one process ---
+
+func richOK(id int) string {
+	return fmt.Sprintf(`{"ok":true,"result":{"message_id":%d,"chat":{"id":%d,"type":"supergroup"}}}`, id, testGroupID)
+}
+
+type richStub struct {
+	mu   sync.Mutex
+	next int
+}
+
+func (r *richStub) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	r.next++
+	id := 5000 + r.next
+	r.mu.Unlock()
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(richOK(id))), Request: req}, nil
+}
+
+func TestGroupHistorySharedAcrossBotsIncludesPeerReplies(t *testing.T) {
+	home, homeGot := newHistoryPlatform(t, nil)
+	search, searchGot := newHistoryBot(t, nil, 43, "searchbot")
+	home.httpClient = &http.Client{Transport: &richStub{}}
+	ctx := context.Background()
+
+	// Human addresses home; search never receives this from Telegram.
+	m := groupMsg(alice, "@mybot what is the codeword?")
+	home.handleMessage(ctx, m)
+	accept((*homeGot)[0])
+	rc := (*homeGot)[0].ReplyCtx
+
+	// home streams its answer: preview, edit, final edit.
+	h, err := home.SendPreviewStart(ctx, rc, "The code")
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	if err := home.UpdateMessage(ctx, h, "The codeword is lemon."); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+
+	// Human then asks search about it.
+	q := groupMsg(alice, "@searchbot did mybot answer?")
+	q.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: 0, Length: len("@searchbot")}}
+	search.handleMessage(ctx, q)
+	if len(*searchGot) != 1 {
+		t.Fatalf("search dispatch = %d", len(*searchGot))
+	}
+	extra := (*searchGot)[0].ExtraContent
+	for _, want := range []string{"Alice (@alice): @mybot what is the codeword?", "mybot (@mybot) [bot]: The codeword is lemon."} {
+		if !strings.Contains(extra, want) {
+			t.Fatalf("search should see %q:\n%s", want, extra)
+		}
+	}
+	if strings.Contains(extra, ": The code\n") {
+		t.Fatalf("partial preview must be replaced by the final text:\n%s", extra)
+	}
+
+	// home's own session must not get its own reply back.
+	home.handleMessage(ctx, groupMsg(alice, "@mybot thanks"))
+	if e := (*homeGot)[1].ExtraContent; strings.Contains(e, "lemon") || strings.Contains(e, "codeword?") {
+		t.Fatalf("own turn and own reply must not be replayed:\n%s", e)
+	}
+	// ...but it does see the human's question to search.
+	if !strings.Contains((*homeGot)[1].ExtraContent, "@searchbot did mybot answer?") {
+		t.Fatalf("home should see the message addressed to search:\n%s", (*homeGot)[1].ExtraContent)
+	}
+}
+
+func TestGroupHistoryDedupesSameTelegramMessageAcrossBots(t *testing.T) {
+	home, _ := newHistoryPlatform(t, nil)
+	search, searchGot := newHistoryBot(t, nil, 43, "searchbot")
+	ctx := context.Background()
+	m := groupMsg(alice, "hello both")
+	home.handleMessage(ctx, m)
+	search.handleMessage(ctx, m) // Telegram delivers the same message to both bots
+
+	q := groupMsg(bob, "@searchbot hi")
+	q.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: 0, Length: len("@searchbot")}}
+	search.handleMessage(ctx, q)
+	if n := strings.Count((*searchGot)[0].ExtraContent, "hello both"); n != 1 {
+		t.Fatalf("duplicate deliveries must be stored once, got %d:\n%s", n, (*searchGot)[0].ExtraContent)
+	}
+}
+
+func TestGroupHistoryViewersAreNamespacedPerBot(t *testing.T) {
+	home, homeGot := newHistoryPlatform(t, nil)
+	search, searchGot := newHistoryBot(t, nil, 43, "searchbot")
+	ctx := context.Background()
+	home.handleMessage(ctx, groupMsg(bob, "shared note"))
+	home.handleMessage(ctx, groupMsg(alice, "@mybot hi"))
+	accept((*homeGot)[0])
+	q := groupMsg(alice, "@searchbot hi")
+	q.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: 0, Length: len("@searchbot")}}
+	search.handleMessage(ctx, q)
+	if (*homeGot)[0].SessionKey != (*searchGot)[0].SessionKey {
+		t.Fatal("test assumes identical session keys across bots")
+	}
+	if !strings.Contains((*searchGot)[0].ExtraContent, "shared note") {
+		t.Fatalf("home consuming history must not advance search's cursor:\n%s", (*searchGot)[0].ExtraContent)
+	}
+}
+
+func TestGroupHistoryDeletedPreviewIsForgotten(t *testing.T) {
+	home, homeGot := newHistoryPlatform(t, nil)
+	search, searchGot := newHistoryBot(t, nil, 43, "searchbot")
+	home.httpClient = &http.Client{Transport: &richStub{}}
+	ctx := context.Background()
+	home.handleMessage(ctx, groupMsg(alice, "@mybot go"))
+	h, err := home.SendPreviewStart(ctx, (*homeGot)[0].ReplyCtx, "stale preview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := home.DeletePreviewMessage(ctx, h); err != nil {
+		t.Fatal(err)
+	}
+	q := groupMsg(alice, "@searchbot ?")
+	q.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: 0, Length: len("@searchbot")}}
+	search.handleMessage(ctx, q)
+	if strings.Contains((*searchGot)[0].ExtraContent, "stale preview") {
+		t.Fatalf("deleted preview must not be shared:\n%s", (*searchGot)[0].ExtraContent)
+	}
+}
+
+func TestGroupHistoryOutboundIgnoresPrivateChats(t *testing.T) {
+	home, _ := newHistoryPlatform(t, nil)
+	home.httpClient = &http.Client{Transport: &richStub{}}
+	if err := home.Send(context.Background(), replyContext{chatID: 7, sessionKey: "telegram:7:7"}, "dm text"); err != nil {
+		t.Fatal(err)
+	}
+	if len(home.groupHistory.scopes) != 0 {
+		t.Fatal("private-chat sends must not be recorded")
 	}
 }

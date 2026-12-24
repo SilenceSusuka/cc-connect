@@ -33,9 +33,10 @@ func init() {
 }
 
 type replyContext struct {
-	chatID    int64
-	threadID  int
-	messageID int
+	chatID     int64
+	threadID   int
+	messageID  int
+	sessionKey string // used to attribute outbound group messages in group history
 }
 
 // telegramBot abstracts the Telegram bot API methods for testability.
@@ -121,7 +122,9 @@ type Platform struct {
 	quietGroupQueueNotice  bool   // skip "message queued" acks in groups
 	reactionEmoji          string // emoji used when enableReactions is on; default ⚡
 	wakeWords              []string
-	groupHistory           *groupHistoryStore // nil unless group_chat_history_share
+	groupHistory           *groupHistoryStore // process-wide; nil unless group_chat_history_share
+	groupHistoryMaxChars   int
+	historyActor           string // bot ID (token prefix), namespaces this bot's viewers in groupHistory
 	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
 	httpClient             *http.Client
@@ -259,6 +262,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 
 	var groupHistory *groupHistoryStore
+	groupHistoryMaxChars := 0
 	if share, _ := opts["group_chat_history_share"].(bool); share {
 		if strictInbound {
 			return nil, fmt.Errorf("telegram: strict_inbound_admission cannot be combined with group_chat_history_share")
@@ -271,8 +275,10 @@ func New(opts map[string]any) (core.Platform, error) {
 		if err != nil {
 			return nil, err
 		}
-		groupHistory = newGroupHistoryStore(maxEntries, maxChars)
+		groupHistory = sharedGroupHistoryStore(maxEntries)
+		groupHistoryMaxChars = maxChars
 	}
+	historyActor, _, _ := strings.Cut(token, ":")
 
 	return &Platform{
 		token:                 token,
@@ -287,6 +293,8 @@ func New(opts map[string]any) (core.Platform, error) {
 		reactionEmoji:         reactionEmoji,
 		wakeWords:             wakeWords,
 		groupHistory:          groupHistory,
+		groupHistoryMaxChars:  groupHistoryMaxChars,
+		historyActor:          historyActor,
 		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
 		httpClient:            httpClient,
@@ -563,7 +571,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 
 	historyScope := ""
 	if isGroup && p.groupHistory != nil {
-		historyScope = "chat:" + channelKey
+		historyScope = groupHistoryScopeKey(msg.Chat.ID, threadID)
 	}
 
 	userID := strconv.FormatInt(msg.From.ID, 10)
@@ -595,13 +603,13 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	if historyScope != "" {
 		switch {
 		case isNewCommand(msg, p.botUsername()):
-			p.groupHistory.skipToLatest(historyScope, sessionKey)
+			p.groupHistory.skipToLatest(historyScope, p.historyViewer(sessionKey))
 		case !isCommand(msg):
 			var entries []groupHistoryEntry
-			entries, historyCommit = p.groupHistory.snapshot(historyScope, sessionKey)
+			entries, historyCommit = p.groupHistory.snapshot(historyScope, p.historyViewer(sessionKey), p.groupHistoryMaxChars)
 			historyText = formatGroupHistory(entries)
 		}
-		p.recordGroupHistory(msg, historyScope, sessionKey)
+		p.recordGroupHistory(msg, historyScope, p.historyViewer(sessionKey))
 	}
 	var delivery *strictTelegramDelivery
 	if p.strictInbound {
@@ -637,7 +645,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		p.dispatchMessage(m, msg, delivery)
 	}
 
-	rctx := replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID}
+	rctx := replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID, sessionKey: sessionKey}
 	if p.enableReactions && delivery == nil {
 		go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, p.incomingReactionEmoji())
 	}
@@ -1192,7 +1200,7 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 	if isGroup {
 		chatName = msg.Chat.Title
 	}
-	rctx := replyContext{chatID: chatID, threadID: threadID, messageID: msgID}
+	rctx := replyContext{chatID: chatID, threadID: threadID, messageID: msgID, sessionKey: sessionKey}
 
 	emptyMarkup := &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{}}
 
@@ -1616,13 +1624,25 @@ func (p *Platform) editRichMessage(ctx context.Context, chatID any, messageID in
 }
 
 func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
+	var sentID int
+	if err := p.reply(ctx, rctx, content, &sentID); err != nil {
+		return err
+	}
+	if rc, ok := rctx.(replyContext); ok {
+		p.recordOutboundGroupHistory(rc.chatID, rc.threadID, rc.sessionKey, sentID, content, false)
+	}
+	return nil
+}
+
+func (p *Platform) reply(ctx context.Context, rctx any, content string, sentID *int) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("telegram: invalid reply context type %T", rctx)
 	}
 
 	// Try native Telegram Bot API 10.x sendRichMessage first
-	if _, err := p.sendRichMessage(ctx, rc.chatID, rc.threadID, rc.messageID, content, nil); err == nil {
+	if m, err := p.sendRichMessage(ctx, rc.chatID, rc.threadID, rc.messageID, content, nil); err == nil {
+		*sentID = sentMessageID(m)
 		return nil
 	} else {
 		slog.Debug("telegram: sendRichMessage fallback", "error", err)
@@ -1642,7 +1662,8 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		ReplyParameters: &models.ReplyParameters{MessageID: rc.messageID},
 	}
 
-	if _, err := bot.SendMessage(ctx, params); err != nil {
+	sent, err := bot.SendMessage(ctx, params)
+	if err != nil {
 		errMsg := err.Error()
 		// Handle HTML parsing errors by falling back to plain text
 		if strings.Contains(errMsg, "can't parse") {
@@ -1654,7 +1675,7 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 			)
 			params.Text = content
 			params.ParseMode = ""
-			_, err = bot.SendMessage(ctx, params)
+			sent, err = bot.SendMessage(ctx, params)
 		}
 		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long by splitting and sending as multiple messages
@@ -1668,18 +1689,31 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 			return fmt.Errorf("telegram: send: %w", err)
 		}
 	}
+	*sentID = sentMessageID(sent)
 	return nil
 }
 
 // Send sends a new message (not a reply)
 func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
+	var sentID int
+	if err := p.send(ctx, rctx, content, &sentID); err != nil {
+		return err
+	}
+	if rc, ok := rctx.(replyContext); ok {
+		p.recordOutboundGroupHistory(rc.chatID, rc.threadID, rc.sessionKey, sentID, content, false)
+	}
+	return nil
+}
+
+func (p *Platform) send(ctx context.Context, rctx any, content string, sentID *int) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("telegram: invalid reply context type %T", rctx)
 	}
 
 	// Try native Telegram Bot API 10.x sendRichMessage first
-	if _, err := p.sendRichMessage(ctx, rc.chatID, rc.threadID, 0, content, nil); err == nil {
+	if m, err := p.sendRichMessage(ctx, rc.chatID, rc.threadID, 0, content, nil); err == nil {
+		*sentID = sentMessageID(m)
 		return nil
 	} else {
 		slog.Debug("telegram: sendRichMessage fallback", "error", err)
@@ -1698,7 +1732,8 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		ParseMode:       models.ParseModeHTML,
 	}
 
-	if _, err := bot.SendMessage(ctx, params); err != nil {
+	sent, err := bot.SendMessage(ctx, params)
+	if err != nil {
 		errMsg := err.Error()
 		// Handle HTML parsing errors by falling back to plain text
 		if strings.Contains(errMsg, "can't parse") {
@@ -1710,7 +1745,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 			)
 			params.Text = content
 			params.ParseMode = ""
-			_, err = bot.SendMessage(ctx, params)
+			sent, err = bot.SendMessage(ctx, params)
 		}
 		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long by splitting and sending as multiple messages
@@ -1724,6 +1759,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 			return fmt.Errorf("telegram: send: %w", err)
 		}
 	}
+	*sentID = sentMessageID(sent)
 	return nil
 }
 
@@ -1871,6 +1907,17 @@ func (*Platform) SupportsScopedPermissionButtons() bool { return true }
 
 // SendWithButtons sends a message with an inline keyboard.
 func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string, buttons [][]core.ButtonOption) error {
+	var sentID int
+	if err := p.sendWithButtons(ctx, rctx, content, buttons, &sentID); err != nil {
+		return err
+	}
+	if rc, ok := rctx.(replyContext); ok {
+		p.recordOutboundGroupHistory(rc.chatID, rc.threadID, rc.sessionKey, sentID, content, false)
+	}
+	return nil
+}
+
+func (p *Platform) sendWithButtons(ctx context.Context, rctx any, content string, buttons [][]core.ButtonOption, sentID *int) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("telegram: invalid reply context type %T", rctx)
@@ -1887,7 +1934,8 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 	markup := &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 
 	// Try native Telegram Bot API 10.x sendRichMessage first
-	if _, err := p.sendRichMessage(ctx, rc.chatID, rc.threadID, 0, content, markup); err == nil {
+	if m, err := p.sendRichMessage(ctx, rc.chatID, rc.threadID, 0, content, markup); err == nil {
+		*sentID = sentMessageID(m)
 		return nil
 	} else {
 		slog.Debug("telegram: sendRichMessage with buttons fallback", "error", err)
@@ -1907,7 +1955,8 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 		ReplyMarkup:     markup,
 	}
 
-	if _, err := bot.SendMessage(ctx, params); err != nil {
+	sent, err := bot.SendMessage(ctx, params)
+	if err != nil {
 		errMsg := err.Error()
 		// Handle HTML parsing errors by falling back to plain text
 		if strings.Contains(errMsg, "can't parse") {
@@ -1919,7 +1968,7 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 			)
 			params.Text = content
 			params.ParseMode = ""
-			_, err = bot.SendMessage(ctx, params)
+			sent, err = bot.SendMessage(ctx, params)
 		}
 		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long: first chunk with buttons, rest without
@@ -1933,6 +1982,7 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 			return fmt.Errorf("telegram: sendWithButtons: %w", err)
 		}
 	}
+	*sentID = sentMessageID(sent)
 	return nil
 }
 
@@ -1949,8 +1999,12 @@ func (p *Platform) DeletePreviewMessage(ctx context.Context, previewHandle any) 
 	_, err = bot.DeleteMessage(ctx, &tgbot.DeleteMessageParams{ChatID: h.chatID, MessageID: h.messageID})
 	if err != nil {
 		slog.Debug("telegram: delete preview message failed", "error", err)
+		return err
 	}
-	return err
+	if p.groupHistory != nil {
+		p.groupHistory.forget(groupHistoryScopeKey(h.chatID, h.threadID), h.messageID)
+	}
+	return nil
 }
 
 func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
@@ -1989,14 +2043,15 @@ func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 		}
 	}
 
-	return replyContext{chatID: chatID, threadID: threadID}, nil
+	return replyContext{chatID: chatID, threadID: threadID, sessionKey: sessionKey}, nil
 }
 
 // telegramPreviewHandle stores the chat, thread, and message IDs for an editable preview message.
 type telegramPreviewHandle struct {
-	chatID    int64
-	threadID  int
-	messageID int
+	chatID     int64
+	threadID   int
+	messageID  int
+	sessionKey string
 }
 
 // SendPreviewStart sends a new message and returns a handle for subsequent edits.
@@ -2008,7 +2063,8 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 
 	// Try native Telegram Bot API 10.x sendRichMessage first
 	if msg, err := p.sendRichMessage(ctx, rc.chatID, rc.threadID, 0, content, nil); err == nil && msg != nil {
-		return &telegramPreviewHandle{chatID: rc.chatID, threadID: rc.threadID, messageID: msg.ID}, nil
+		p.recordOutboundGroupHistory(rc.chatID, rc.threadID, rc.sessionKey, msg.ID, content, false)
+		return &telegramPreviewHandle{chatID: rc.chatID, threadID: rc.threadID, messageID: msg.ID, sessionKey: rc.sessionKey}, nil
 	} else {
 		slog.Debug("telegram: sendRichMessage preview start fallback", "error", err)
 	}
@@ -2055,11 +2111,22 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 			return nil, fmt.Errorf("telegram: send preview: %w", err)
 		}
 	}
-	return &telegramPreviewHandle{chatID: rc.chatID, threadID: rc.threadID, messageID: sent.ID}, nil
+	p.recordOutboundGroupHistory(rc.chatID, rc.threadID, rc.sessionKey, sent.ID, content, false)
+	return &telegramPreviewHandle{chatID: rc.chatID, threadID: rc.threadID, messageID: sent.ID, sessionKey: rc.sessionKey}, nil
 }
 
 // UpdateMessage edits an existing message identified by previewHandle.
 func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content string) error {
+	if err := p.updateMessage(ctx, previewHandle, content); err != nil {
+		return err
+	}
+	if h, ok := previewHandle.(*telegramPreviewHandle); ok {
+		p.recordOutboundGroupHistory(h.chatID, h.threadID, h.sessionKey, h.messageID, content, true)
+	}
+	return nil
+}
+
+func (p *Platform) updateMessage(ctx context.Context, previewHandle any, content string) error {
 	h, ok := previewHandle.(*telegramPreviewHandle)
 	if !ok {
 		return fmt.Errorf("telegram: invalid preview handle type %T", previewHandle)

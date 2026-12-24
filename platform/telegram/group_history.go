@@ -18,12 +18,18 @@ import (
 // forum topic) and, when the bot is addressed, prepends the entries that the
 // triggering session has not seen yet as context-only ExtraContent.
 //
-// Unlike the Feishu variant, consumption is tracked per session key instead of
-// deleting entries: Telegram group sessions are per sender by default, so one
-// chat feeds several sessions (the human, each peer bot) and each of them
-// must see what happened since its own last turn. Entries that originated from
-// the triggering session itself are skipped because the agent already has
-// them in its own conversation.
+// The log is shared by every Telegram platform in the process that enables
+// the option. Telegram does not deliver a bot's own messages to itself and
+// often does not deliver one bot's messages to another, so each bot also
+// records what it sends; entries are deduplicated by Telegram message ID, and
+// edits of a streamed preview replace the earlier partial text.
+//
+// Unlike the Feishu variant, consumption is tracked per viewer (bot + session
+// key) instead of deleting entries: Telegram group sessions are per sender by
+// default, so one chat feeds several sessions in several bots, and each must
+// see what happened since its own last turn. Entries that originated from the
+// viewing session itself (its trigger, its own reply) are skipped because the
+// agent already has them in its conversation.
 
 const (
 	defaultGroupHistoryMaxEntries = 50
@@ -35,7 +41,8 @@ const (
 
 type groupHistoryEntry struct {
 	id         uint64
-	origin     string // session key that dispatched this message, "" when it did not trigger this bot
+	msgID      int                 // Telegram message ID in this chat, 0 when unknown
+	origins    map[string]struct{} // viewers that already have this entry in their conversation
 	senderName string
 	senderBot  bool
 	sentAt     time.Time
@@ -44,26 +51,44 @@ type groupHistoryEntry struct {
 
 type groupHistoryScope struct {
 	entries []groupHistoryEntry
-	// seen maps session key -> highest entry id already delivered to it.
+	// seen maps viewer -> highest entry id already delivered to it.
 	seen map[string]uint64
 }
 
 type groupHistoryStore struct {
 	mu         sync.Mutex
 	maxEntries int
-	maxChars   int
 	nextID     uint64
 	scopes     map[string]*groupHistoryScope
 }
 
-func newGroupHistoryStore(maxEntries, maxChars int) *groupHistoryStore {
+func newGroupHistoryStore(maxEntries int) *groupHistoryStore {
 	if maxEntries <= 0 {
 		maxEntries = defaultGroupHistoryMaxEntries
 	}
-	if maxChars <= 0 {
-		maxChars = defaultGroupHistoryMaxChars
+	return &groupHistoryStore{maxEntries: maxEntries, scopes: make(map[string]*groupHistoryScope)}
+}
+
+var (
+	sharedGroupHistoryMu sync.Mutex
+	sharedGroupHistory   *groupHistoryStore
+)
+
+// sharedGroupHistoryStore returns the process-wide log, growing its capacity
+// to the largest group_history_max_entries requested by any platform.
+func sharedGroupHistoryStore(maxEntries int) *groupHistoryStore {
+	sharedGroupHistoryMu.Lock()
+	defer sharedGroupHistoryMu.Unlock()
+	if sharedGroupHistory == nil {
+		sharedGroupHistory = newGroupHistoryStore(maxEntries)
+		return sharedGroupHistory
 	}
-	return &groupHistoryStore{maxEntries: maxEntries, maxChars: maxChars, scopes: make(map[string]*groupHistoryScope)}
+	sharedGroupHistory.mu.Lock()
+	if maxEntries > sharedGroupHistory.maxEntries {
+		sharedGroupHistory.maxEntries = maxEntries
+	}
+	sharedGroupHistory.mu.Unlock()
+	return sharedGroupHistory
 }
 
 func (s *groupHistoryStore) scope(key string) *groupHistoryScope {
@@ -75,28 +100,78 @@ func (s *groupHistoryStore) scope(key string) *groupHistoryScope {
 	return sc
 }
 
-func (s *groupHistoryStore) remember(scopeKey string, e groupHistoryEntry) {
+func (sc *groupHistoryScope) find(msgID int) int {
+	if msgID == 0 {
+		return -1
+	}
+	for i := len(sc.entries) - 1; i >= 0; i-- {
+		if sc.entries[i].msgID == msgID {
+			return i
+		}
+	}
+	return -1
+}
+
+// remember logs e. origin is the viewer that already has the message in its
+// conversation ("" for none). When an entry with the same Telegram message ID
+// exists, the call only adds origin, unless replace is set and the text
+// changed: then the entry moves to the end with the new text so viewers that
+// saw a partial preview get the final version.
+func (s *groupHistoryStore) remember(scopeKey string, e groupHistoryEntry, origin string, replace bool) {
 	if s == nil || scopeKey == "" || strings.TrimSpace(e.text) == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	sc := s.scope(scopeKey)
+	e.origins = map[string]struct{}{}
+	if i := sc.find(e.msgID); i >= 0 {
+		old := sc.entries[i]
+		if origin != "" {
+			old.origins[origin] = struct{}{}
+		}
+		if !replace || old.text == e.text {
+			return
+		}
+		e.origins, e.sentAt = old.origins, old.sentAt
+		sc.entries = append(sc.entries[:i], sc.entries[i+1:]...)
+	}
+	if origin != "" {
+		e.origins[origin] = struct{}{}
+	}
 	s.nextID++
 	e.id = s.nextID
-	sc := s.scope(scopeKey)
 	sc.entries = append(sc.entries, e)
 	if over := len(sc.entries) - s.maxEntries; over > 0 {
 		sc.entries = append(sc.entries[:0:0], sc.entries[over:]...)
 	}
 }
 
-// snapshot returns the unseen entries for sessionKey (newest kept when the
-// character budget is exceeded) and a callback that marks them as delivered.
-// The callback must only run once the engine accepts the turn, so a rejected
-// or rate-limited message does not lose context.
-func (s *groupHistoryStore) snapshot(scopeKey, sessionKey string) ([]groupHistoryEntry, func()) {
-	if s == nil || scopeKey == "" || sessionKey == "" {
+func (s *groupHistoryStore) forget(scopeKey string, msgID int) {
+	if s == nil || scopeKey == "" || msgID == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sc := s.scopes[scopeKey]
+	if sc == nil {
+		return
+	}
+	if i := sc.find(msgID); i >= 0 {
+		sc.entries = append(sc.entries[:i], sc.entries[i+1:]...)
+	}
+}
+
+// snapshot returns the unseen entries for viewer (newest kept when maxChars
+// is exceeded) and a callback that marks them as delivered. The callback must
+// only run once the engine accepts the turn, so a rejected or rate-limited
+// message does not lose context.
+func (s *groupHistoryStore) snapshot(scopeKey, viewer string, maxChars int) ([]groupHistoryEntry, func()) {
+	if s == nil || scopeKey == "" || viewer == "" {
 		return nil, nil
+	}
+	if maxChars <= 0 {
+		maxChars = defaultGroupHistoryMaxChars
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -104,19 +179,19 @@ func (s *groupHistoryStore) snapshot(scopeKey, sessionKey string) ([]groupHistor
 	if sc == nil || len(sc.entries) == 0 {
 		return nil, nil
 	}
-	seen := sc.seen[sessionKey]
+	seen := sc.seen[viewer]
 	maxID := sc.entries[len(sc.entries)-1].id
 	if maxID <= seen {
 		return nil, nil
 	}
 	var picked []groupHistoryEntry
-	budget := s.maxChars
+	budget := maxChars
 	for i := len(sc.entries) - 1; i >= 0; i-- {
 		e := sc.entries[i]
 		if e.id <= seen {
 			break
 		}
-		if e.origin == sessionKey {
+		if _, own := e.origins[viewer]; own {
 			continue
 		}
 		cost := utf8.RuneCountInString(e.text) + utf8.RuneCountInString(e.senderName) + 16
@@ -134,27 +209,27 @@ func (s *groupHistoryStore) snapshot(scopeKey, sessionKey string) ([]groupHistor
 		// Only own messages were pending; advance the cursor directly. s.mu is
 		// already held here and sync.Mutex is not reentrant, so this must not
 		// go through markSeen.
-		sc.seen[sessionKey] = maxID
+		sc.seen[viewer] = maxID
 		return nil, nil
 	}
 	var once sync.Once
-	commit := func() { once.Do(func() { s.markSeen(scopeKey, sessionKey, maxID) }) }
+	commit := func() { once.Do(func() { s.markSeen(scopeKey, viewer, maxID) }) }
 	return picked, commit
 }
 
-func (s *groupHistoryStore) markSeen(scopeKey, sessionKey string, id uint64) {
+func (s *groupHistoryStore) markSeen(scopeKey, viewer string, id uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sc := s.scope(scopeKey)
-	if sc.seen[sessionKey] < id {
-		sc.seen[sessionKey] = id
+	if sc.seen[viewer] < id {
+		sc.seen[viewer] = id
 	}
 }
 
-// skipToLatest marks everything currently logged as seen for sessionKey; used
-// by /new so a fresh agent session does not get the previous backlog.
-func (s *groupHistoryStore) skipToLatest(scopeKey, sessionKey string) {
-	if s == nil || scopeKey == "" || sessionKey == "" {
+// skipToLatest marks everything currently logged as seen for viewer; used by
+// /new so a fresh agent session does not get the previous backlog.
+func (s *groupHistoryStore) skipToLatest(scopeKey, viewer string) {
+	if s == nil || scopeKey == "" || viewer == "" {
 		return
 	}
 	s.mu.Lock()
@@ -163,7 +238,7 @@ func (s *groupHistoryStore) skipToLatest(scopeKey, sessionKey string) {
 	if sc == nil || len(sc.entries) == 0 {
 		return
 	}
-	sc.seen[sessionKey] = sc.entries[len(sc.entries)-1].id
+	sc.seen[viewer] = sc.entries[len(sc.entries)-1].id
 }
 
 func formatGroupHistory(entries []groupHistoryEntry) string {
@@ -225,12 +300,7 @@ func groupHistoryText(msg *models.Message) string {
 		prefix := "(reply to " + telegramSenderName(r.From) + ") "
 		body = prefix + body
 	}
-	text := strings.TrimSpace(strings.TrimSpace(tag + " " + body))
-	if utf8.RuneCountInString(text) > groupHistoryEntryMaxRunes {
-		runes := []rune(text)
-		text = string(runes[:groupHistoryEntryMaxRunes]) + "…"
-	}
-	return text
+	return truncateGroupHistoryText(tag + " " + body)
 }
 
 func telegramSenderName(u *models.User) string {
@@ -271,8 +341,31 @@ func isNewCommand(msg *models.Message, botName string) bool {
 	return strings.EqualFold(cmd, "/new")
 }
 
-// recordGroupHistory logs msg for later turns. origin is the session key the
-// message was dispatched to, or "" when it was not dispatched.
+func truncateGroupHistoryText(text string) string {
+	text = strings.TrimSpace(text)
+	if utf8.RuneCountInString(text) > groupHistoryEntryMaxRunes {
+		runes := []rune(text)
+		text = string(runes[:groupHistoryEntryMaxRunes]) + "…"
+	}
+	return text
+}
+
+func groupHistoryScopeKey(chatID int64, threadID int) string {
+	return "chat:" + buildChannelKey(chatID, threadID)
+}
+
+// historyViewer identifies one session of this bot in the shared log. Session
+// keys alone are not unique across bots (the same human has the same key in
+// every bot), so they are prefixed with the bot ID.
+func (p *Platform) historyViewer(sessionKey string) string {
+	if sessionKey == "" {
+		return ""
+	}
+	return p.historyActor + "|" + sessionKey
+}
+
+// recordGroupHistory logs an inbound msg. origin is the viewer the message
+// was dispatched to, or "" when it did not trigger this bot.
 func (p *Platform) recordGroupHistory(msg *models.Message, scopeKey, origin string) {
 	if p.groupHistory == nil || !isGroupChat(msg) || msg.From == nil {
 		return
@@ -286,12 +379,43 @@ func (p *Platform) recordGroupHistory(msg *models.Message, scopeKey, origin stri
 		sentAt = time.Unix(int64(msg.Date), 0)
 	}
 	p.groupHistory.remember(scopeKey, groupHistoryEntry{
-		origin:     origin,
+		msgID:      msg.ID,
 		senderName: telegramSenderName(msg.From),
 		senderBot:  msg.From.IsBot,
 		sentAt:     sentAt,
 		text:       text,
-	})
+	}, origin, false)
+}
+
+// recordOutboundGroupHistory logs text this bot sent to a group. msgID is the
+// sent message (0 when unknown, e.g. chunked sends); replace is set for edits.
+func (p *Platform) recordOutboundGroupHistory(chatID int64, threadID int, sessionKey string, msgID int, content string, replace bool) {
+	if p.groupHistory == nil || chatID >= 0 {
+		return
+	}
+	text := truncateGroupHistoryText(content)
+	if text == "" {
+		return
+	}
+	self := p.selfUser
+	name := "bot " + p.historyActor
+	if self != nil {
+		name = telegramSenderName(self)
+	}
+	p.groupHistory.remember(groupHistoryScopeKey(chatID, threadID), groupHistoryEntry{
+		msgID:      msgID,
+		senderName: name,
+		senderBot:  true,
+		sentAt:     time.Now(),
+		text:       text,
+	}, p.historyViewer(sessionKey), replace)
+}
+
+func sentMessageID(m *models.Message) int {
+	if m == nil {
+		return 0
+	}
+	return m.ID
 }
 
 func parsePositiveIntOption(opts map[string]any, key string, def, limit int) (int, error) {

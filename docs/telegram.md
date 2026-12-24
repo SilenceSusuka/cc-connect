@@ -116,7 +116,11 @@ token = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz-123456"
 # its own last turn as a context-only block ahead of the request. Messages from
 # other bots and from users outside allow_from are included (they still cannot
 # trigger the bot); chats rejected by allow_chat are never recorded. /new skips
-# the backlog for that session. The buffer is lost on restart. Requires privacy
+# the backlog for that session. The log is shared by every Telegram bot in the
+# same cc-connect process that enables the option, and each bot also records the
+# final text of its own replies (Telegram never delivers a bot's own messages to
+# it and often not to other bots), so peer bots see each other's answers.
+# Streamed previews are replaced by their final edit. The buffer is lost on restart. Requires privacy
 # mode to be disabled in BotFather (check getMe → can_read_all_group_messages).
 # Cannot be combined with strict_inbound_admission. Default false.
 # group_chat_history_share = true
