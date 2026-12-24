@@ -121,6 +121,7 @@ type Platform struct {
 	quietGroupQueueNotice  bool   // skip "message queued" acks in groups
 	reactionEmoji          string // emoji used when enableReactions is on; default ⚡
 	wakeWords              []string
+	groupHistory           *groupHistoryStore // nil unless group_chat_history_share
 	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
 	httpClient             *http.Client
@@ -257,6 +258,22 @@ func New(opts map[string]any) (core.Platform, error) {
 		wakeWords = parseWakeWords(v)
 	}
 
+	var groupHistory *groupHistoryStore
+	if share, _ := opts["group_chat_history_share"].(bool); share {
+		if strictInbound {
+			return nil, fmt.Errorf("telegram: strict_inbound_admission cannot be combined with group_chat_history_share")
+		}
+		maxEntries, err := parsePositiveIntOption(opts, "group_history_max_entries", defaultGroupHistoryMaxEntries, maxGroupHistoryEntriesLimit)
+		if err != nil {
+			return nil, err
+		}
+		maxChars, err := parsePositiveIntOption(opts, "group_history_max_chars", defaultGroupHistoryMaxChars, maxGroupHistoryCharsLimit)
+		if err != nil {
+			return nil, err
+		}
+		groupHistory = newGroupHistoryStore(maxEntries, maxChars)
+	}
+
 	return &Platform{
 		token:                 token,
 		allowFrom:             allowFrom,
@@ -269,6 +286,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		quietGroupQueueNotice: quietGroupQueueNotice,
 		reactionEmoji:         reactionEmoji,
 		wakeWords:             wakeWords,
+		groupHistory:          groupHistory,
 		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
 		httpClient:            httpClient,
@@ -543,9 +561,17 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	sessionKey := p.buildSessionKey(msg.Chat.ID, threadID, msg.From.ID)
 	channelKey := buildChannelKey(msg.Chat.ID, threadID)
 
+	historyScope := ""
+	if isGroup && p.groupHistory != nil {
+		historyScope = "chat:" + channelKey
+	}
+
 	userID := strconv.FormatInt(msg.From.ID, 10)
 	if !core.AllowList(p.allowFrom, userID) {
 		slog.Debug("telegram: message from unauthorized user", "user", userID)
+		// The chat (allow_chat) decides what may be observed; allow_from only
+		// decides who may trigger a turn.
+		p.recordGroupHistory(msg, historyScope, "")
 		return
 	}
 
@@ -557,8 +583,25 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	if isGroup && !p.groupReplyAll {
 		slog.Debug("telegram: checking group message", "text_len", len(msg.Text), "is_command", isCommand(msg))
 		if !p.isDirectedAtBot(msg) {
+			p.recordGroupHistory(msg, historyScope, "")
 			return
 		}
+	}
+
+	// Attach what happened in the group since this session's last turn, then
+	// log the triggering message itself (the session already sees it).
+	var historyText string
+	var historyCommit func()
+	if historyScope != "" {
+		switch {
+		case isNewCommand(msg, p.botUsername()):
+			p.groupHistory.skipToLatest(historyScope, sessionKey)
+		case !isCommand(msg):
+			var entries []groupHistoryEntry
+			entries, historyCommit = p.groupHistory.snapshot(historyScope, sessionKey)
+			historyText = formatGroupHistory(entries)
+		}
+		p.recordGroupHistory(msg, historyScope, sessionKey)
 	}
 	var delivery *strictTelegramDelivery
 	if p.strictInbound {
@@ -585,6 +628,15 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		}()
 	}
 
+	dispatch := func(m *core.Message) {
+		if historyText != "" {
+			m.ExtraContent = historyText
+			m.OnAccepted = historyCommit
+			slog.Debug("telegram: attaching group history", "session", sessionKey, "chars", len(historyText))
+		}
+		p.dispatchMessage(m, msg, delivery)
+	}
+
 	rctx := replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID}
 	if p.enableReactions && delivery == nil {
 		go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, p.incomingReactionEmoji())
@@ -592,28 +644,28 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	botName := p.botUsername()
 
 	if msg.Dice != nil {
-		p.dispatchMessage(&core.Message{
+		dispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "telegram",
 			UserID: userID, UserName: userName, ChatName: chatName,
 			Content:    formatDiceContent(msg.Dice),
 			MessageID:  strconv.Itoa(msg.ID),
 			ChannelKey: channelKey,
 			ReplyCtx:   rctx,
-		}, msg, delivery)
+		})
 		return
 	}
 
 	// Stickers are ignored unless forward_stickers is set, so enabling this
 	// platform does not start agent turns for every sticker by default.
 	if msg.Sticker != nil && p.forwardStickers {
-		p.dispatchMessage(&core.Message{
+		dispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "telegram",
 			UserID: userID, UserName: userName, ChatName: chatName,
 			Content:    formatStickerContent(msg.Sticker),
 			MessageID:  strconv.Itoa(msg.ID),
 			ChannelKey: channelKey,
 			ReplyCtx:   rctx,
-		}, msg, delivery)
+		})
 		return
 	}
 
@@ -624,7 +676,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			return
 		}
 		caption := stripBotMention(msg.Caption, botName)
-		p.dispatchMessage(&core.Message{
+		dispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "telegram",
 			UserID: userID, UserName: userName, ChatName: chatName,
 			Content:    caption,
@@ -632,7 +684,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			ChannelKey: channelKey,
 			Images:     []core.ImageAttachment{{MimeType: "image/jpeg", Data: imgData}},
 			ReplyCtx:   rctx,
-		}, msg, delivery)
+		})
 		return
 	}
 
@@ -642,7 +694,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		if err != nil {
 			return
 		}
-		p.dispatchMessage(&core.Message{
+		dispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "telegram",
 			UserID: userID, UserName: userName, ChatName: chatName,
 			MessageID:  strconv.Itoa(msg.ID),
@@ -654,7 +706,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				Duration: msg.Voice.Duration,
 			},
 			ReplyCtx: rctx,
-		}, msg, delivery)
+		})
 		return
 	}
 
@@ -671,7 +723,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				format = parts[1]
 			}
 		}
-		p.dispatchMessage(&core.Message{
+		dispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "telegram",
 			UserID: userID, UserName: userName, ChatName: chatName,
 			MessageID:  strconv.Itoa(msg.ID),
@@ -683,7 +735,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				Duration: msg.Audio.Duration,
 			},
 			ReplyCtx: rctx,
-		}, msg, delivery)
+		})
 		return
 	}
 
@@ -694,7 +746,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			return
 		}
 		caption := stripBotMention(msg.Caption, botName)
-		p.dispatchMessage(&core.Message{
+		dispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "telegram",
 			UserID: userID, UserName: userName, ChatName: chatName,
 			Content:    caption,
@@ -702,13 +754,13 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			ChannelKey: channelKey,
 			Files:      []core.FileAttachment{{MimeType: msg.Document.MimeType, Data: fileData, FileName: msg.Document.FileName}},
 			ReplyCtx:   rctx,
-		}, msg, delivery)
+		})
 		return
 	}
 
 	if msg.Location != nil {
 		slog.Info("telegram: location received", "user", userName, "latitude", msg.Location.Latitude, "longitude", msg.Location.Longitude)
-		p.dispatchMessage(&core.Message{
+		dispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "telegram",
 			UserID: userID, UserName: userName, ChatName: chatName,
 			MessageID:  strconv.Itoa(msg.ID),
@@ -722,7 +774,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				ProximityAlertRadius: msg.Location.ProximityAlertRadius,
 			},
 			ReplyCtx: rctx,
-		}, msg, delivery)
+		})
 		return
 	}
 	if msg.Text == "" {
@@ -731,14 +783,14 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 
 	text := stripBotMention(msg.Text, botName)
 	slog.Debug("telegram: message received", "user", userName, "chat", msg.Chat.ID)
-	p.dispatchMessage(&core.Message{
+	dispatch(&core.Message{
 		SessionKey: sessionKey, Platform: "telegram",
 		UserID: userID, UserName: userName, ChatName: chatName,
 		Content:    text,
 		MessageID:  strconv.Itoa(msg.ID),
 		ChannelKey: channelKey,
 		ReplyCtx:   rctx,
-	}, msg, delivery)
+	})
 }
 
 func (p *Platform) logSkippedOfflineMessages() {
@@ -763,6 +815,11 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, del
 		msg.Content = enrichTextLinks(msg.Content, tgMsg.CaptionEntities)
 	}
 	if len(extras) > 0 {
+		if msg.ExtraContent != "" {
+			// Group history (if any) goes first, then the reply quote / location
+			// that belongs to the triggering message.
+			extras = append([]string{msg.ExtraContent}, extras...)
+		}
 		msg.ExtraContent = strings.Join(extras, "\n")
 	}
 	if p.quietGroupQueueNotice && (tgMsg.Chat.Type == models.ChatTypeGroup || tgMsg.Chat.Type == models.ChatTypeSupergroup) {

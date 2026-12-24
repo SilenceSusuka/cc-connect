@@ -109,6 +109,20 @@ token = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz-123456"
 #   groups are ignored. Supergroup IDs usually look like -1001234567890.
 # allow_chat = "-1001234567890"
 
+# group_chat_history_share: bots cannot fetch chat history through the Bot API,
+# so by default a group message that does not address the bot is lost. When
+# enabled, such messages are kept in memory per group (or forum topic), and the
+# next time the bot is addressed the session receives everything posted since
+# its own last turn as a context-only block ahead of the request. Messages from
+# other bots and from users outside allow_from are included (they still cannot
+# trigger the bot); chats rejected by allow_chat are never recorded. /new skips
+# the backlog for that session. The buffer is lost on restart. Requires privacy
+# mode to be disabled in BotFather (check getMe → can_read_all_group_messages).
+# Cannot be combined with strict_inbound_admission. Default false.
+# group_chat_history_share = true
+# group_history_max_entries = 50   # per group/topic, 1–1000
+# group_history_max_chars = 8000   # per turn, newest entries kept first
+
 # Optional proxy for Telegram Bot API access.
 # Supports URLs like:
 #   http://127.0.0.1:7890

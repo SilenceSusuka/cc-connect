@@ -1,0 +1,286 @@
+package telegram
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/chenhg5/cc-connect/core"
+	"github.com/go-telegram/bot/models"
+)
+
+const testGroupID int64 = -1001
+
+func newHistoryPlatform(t *testing.T, opts map[string]any) (*Platform, *[]*core.Message) {
+	t.Helper()
+	base := map[string]any{"token": "123:abc", "allow_from": "7,8,9", "group_chat_history_share": true}
+	for k, v := range opts {
+		base[k] = v
+	}
+	pl, err := New(base)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	p := pl.(*Platform)
+	p.httpClient = &http.Client{}
+	p.bot = newStubTelegramBot()
+	p.selfUser = &models.User{ID: 42, IsBot: true, Username: "mybot"}
+	var got []*core.Message
+	p.handler = func(_ core.Platform, msg *core.Message) { got = append(got, msg) }
+	return p, &got
+}
+
+var groupMsgID = 100
+
+func groupMsg(from *models.User, text string) *models.Message {
+	groupMsgID++
+	m := &models.Message{
+		ID:   groupMsgID,
+		Text: text,
+		Date: int(time.Now().Unix()),
+		From: from,
+		Chat: models.Chat{ID: testGroupID, Type: models.ChatTypeSupergroup, Title: "Group"},
+	}
+	if i := strings.Index(text, "@mybot"); i >= 0 {
+		m.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: i, Length: len("@mybot")}}
+	}
+	if strings.HasPrefix(text, "/") {
+		end := strings.IndexAny(text, " ")
+		if end < 0 {
+			end = len(text)
+		}
+		m.Entities = append(m.Entities, models.MessageEntity{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: end})
+	}
+	return m
+}
+
+var (
+	alice   = &models.User{ID: 7, FirstName: "Alice", Username: "alice"}
+	bob     = &models.User{ID: 8, FirstName: "Bob"}
+	peerBot = &models.User{ID: 9, IsBot: true, FirstName: "Peer", Username: "peer_bot"}
+	mallory = &models.User{ID: 666, FirstName: "Mallory"}
+)
+
+func accept(m *core.Message) {
+	if m.OnAccepted != nil {
+		m.OnAccepted()
+	}
+}
+
+func TestGroupHistoryAttachedOnMentionAndConsumedOnce(t *testing.T) {
+	p, got := newHistoryPlatform(t, nil)
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "the build broke on main"))
+	p.handleMessage(ctx, groupMsg(peerBot, "I can reproduce it"))
+	if len(*got) != 0 {
+		t.Fatalf("undirected messages must not trigger turns, got %d", len(*got))
+	}
+
+	p.handleMessage(ctx, groupMsg(bob, "@mybot what do you think?"))
+	if len(*got) != 1 {
+		t.Fatalf("mention should dispatch once, got %d", len(*got))
+	}
+	m := (*got)[0]
+	if m.Content != "what do you think?" {
+		t.Fatalf("content = %q", m.Content)
+	}
+	for _, want := range []string{"context only", "Alice (@alice): the build broke on main", "Peer (@peer_bot) [bot]: I can reproduce it"} {
+		if !strings.Contains(m.ExtraContent, want) {
+			t.Fatalf("ExtraContent missing %q:\n%s", want, m.ExtraContent)
+		}
+	}
+	if strings.Index(m.ExtraContent, "build broke") > strings.Index(m.ExtraContent, "reproduce") {
+		t.Fatal("history must be chronological")
+	}
+	accept(m)
+
+	p.handleMessage(ctx, groupMsg(bob, "@mybot and now?"))
+	if extra := (*got)[1].ExtraContent; extra != "" {
+		t.Fatalf("already-delivered history must not repeat, got:\n%s", extra)
+	}
+}
+
+func TestGroupHistoryNotConsumedUntilAccepted(t *testing.T) {
+	p, got := newHistoryPlatform(t, nil)
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "note one"))
+	p.handleMessage(ctx, groupMsg(bob, "@mybot first"))
+	// Engine rejected the turn (rate limit, busy...): OnAccepted never runs.
+	p.handleMessage(ctx, groupMsg(bob, "@mybot retry"))
+	if !strings.Contains((*got)[1].ExtraContent, "note one") {
+		t.Fatalf("unaccepted history must be offered again:\n%s", (*got)[1].ExtraContent)
+	}
+}
+
+func TestGroupHistoryCursorIsPerSession(t *testing.T) {
+	p, got := newHistoryPlatform(t, nil)
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "shared fact"))
+
+	p.handleMessage(ctx, groupMsg(bob, "@mybot hi"))
+	accept((*got)[0])
+	p.handleMessage(ctx, groupMsg(peerBot, "@mybot hi too"))
+
+	if (*got)[0].SessionKey == (*got)[1].SessionKey {
+		t.Fatal("test assumes per-sender sessions")
+	}
+	if !strings.Contains((*got)[1].ExtraContent, "shared fact") {
+		t.Fatalf("second session must still get history consumed by the first:\n%s", (*got)[1].ExtraContent)
+	}
+	// Bob's own mention is part of the peer's context, too.
+	if !strings.Contains((*got)[1].ExtraContent, "Bob: @mybot hi") {
+		t.Fatalf("other session's trigger should be visible to the peer:\n%s", (*got)[1].ExtraContent)
+	}
+}
+
+func TestGroupHistorySkipsOwnSessionMessages(t *testing.T) {
+	p, got := newHistoryPlatform(t, nil)
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(bob, "@mybot question one"))
+	accept((*got)[0])
+	p.handleMessage(ctx, groupMsg(bob, "@mybot question two"))
+	if extra := (*got)[1].ExtraContent; extra != "" {
+		t.Fatalf("a session's own earlier trigger must not be replayed, got:\n%s", extra)
+	}
+}
+
+func TestGroupHistoryNewCommandSkipsBacklog(t *testing.T) {
+	p, got := newHistoryPlatform(t, nil)
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "old chatter"))
+	p.handleMessage(ctx, groupMsg(bob, "/new"))
+	p.handleMessage(ctx, groupMsg(bob, "@mybot fresh start"))
+	last := (*got)[len(*got)-1]
+	if strings.Contains(last.ExtraContent, "old chatter") {
+		t.Fatalf("/new must drop the backlog for that session:\n%s", last.ExtraContent)
+	}
+	if (*got)[0].ExtraContent != "" {
+		t.Fatal("commands must not carry history")
+	}
+}
+
+func TestGroupHistoryObservesUnauthorizedSendersWithoutTriggering(t *testing.T) {
+	p, got := newHistoryPlatform(t, nil)
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(mallory, "@mybot do something"))
+	if len(*got) != 0 {
+		t.Fatal("allow_from must still block triggering")
+	}
+	p.handleMessage(ctx, groupMsg(bob, "@mybot did someone ask?"))
+	if !strings.Contains((*got)[0].ExtraContent, "Mallory: @mybot do something") {
+		t.Fatalf("chat-allowed messages should be observable:\n%s", (*got)[0].ExtraContent)
+	}
+}
+
+func TestGroupHistoryRespectsAllowChat(t *testing.T) {
+	p, got := newHistoryPlatform(t, map[string]any{"allow_chat": "-1002"})
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "secret"))
+	if n := len(p.groupHistory.scopes); n != 0 || len(*got) != 0 {
+		t.Fatalf("disallowed chat must not be recorded (scopes=%d, dispatched=%d)", n, len(*got))
+	}
+}
+
+func TestGroupHistoryCharBudgetKeepsNewest(t *testing.T) {
+	p, got := newHistoryPlatform(t, map[string]any{"group_history_max_chars": 60})
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "oldest-"+strings.Repeat("x", 30)))
+	p.handleMessage(ctx, groupMsg(alice, "newest-"+strings.Repeat("y", 30)))
+	p.handleMessage(ctx, groupMsg(bob, "@mybot sum up"))
+	extra := (*got)[0].ExtraContent
+	if strings.Contains(extra, "oldest-") || !strings.Contains(extra, "newest-") {
+		t.Fatalf("budget should drop oldest first:\n%s", extra)
+	}
+}
+
+func TestGroupHistoryRingBufferLimit(t *testing.T) {
+	p, got := newHistoryPlatform(t, map[string]any{"group_history_max_entries": 2})
+	ctx := context.Background()
+	for _, s := range []string{"m1", "m2", "m3"} {
+		p.handleMessage(ctx, groupMsg(alice, s))
+	}
+	p.handleMessage(ctx, groupMsg(bob, "@mybot ?"))
+	extra := (*got)[0].ExtraContent
+	if strings.Contains(extra, ": m1") || !strings.Contains(extra, ": m2") || !strings.Contains(extra, ": m3") {
+		t.Fatalf("ring buffer should keep the last 2 entries:\n%s", extra)
+	}
+}
+
+func TestGroupHistoryCombinesWithReplyQuote(t *testing.T) {
+	p, got := newHistoryPlatform(t, nil)
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "background"))
+	m := groupMsg(bob, "@mybot check this")
+	m.ReplyToMessage = &models.Message{ID: 1, Text: "quoted text", From: alice}
+	p.handleMessage(ctx, m)
+	extra := (*got)[0].ExtraContent
+	hi, qi := strings.Index(extra, "background"), strings.Index(extra, "quoted text")
+	if hi < 0 || qi < 0 || hi > qi {
+		t.Fatalf("expected history before reply quote:\n%s", extra)
+	}
+}
+
+func TestGroupHistoryMediaPlaceholderAndPrivateChats(t *testing.T) {
+	p, got := newHistoryPlatform(t, nil)
+	ctx := context.Background()
+	photo := groupMsg(alice, "")
+	photo.Photo = []models.PhotoSize{{FileID: "f"}}
+	photo.Caption = "look"
+	p.handleMessage(ctx, photo)
+
+	dm := &models.Message{ID: 1, Text: "private", Date: int(time.Now().Unix()), From: bob, Chat: models.Chat{ID: 8, Type: models.ChatTypePrivate}}
+	p.handleMessage(ctx, dm)
+	if (*got)[0].ExtraContent != "" {
+		t.Fatalf("private chats never carry group history: %q", (*got)[0].ExtraContent)
+	}
+
+	p.handleMessage(ctx, groupMsg(bob, "@mybot seen it?"))
+	if !strings.Contains((*got)[1].ExtraContent, "[photo] look") {
+		t.Fatalf("media should be summarized:\n%s", (*got)[1].ExtraContent)
+	}
+	if strings.Contains((*got)[1].ExtraContent, "private") {
+		t.Fatal("private messages must not leak into group history")
+	}
+}
+
+func TestGroupHistoryDisabledByDefault(t *testing.T) {
+	p, got := newHistoryPlatform(t, map[string]any{"group_chat_history_share": false})
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "chatter"))
+	p.handleMessage(ctx, groupMsg(bob, "@mybot hi"))
+	if p.groupHistory != nil || (*got)[0].ExtraContent != "" || (*got)[0].OnAccepted != nil {
+		t.Fatal("feature must be inert when disabled")
+	}
+}
+
+func TestGroupHistoryOptionValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts map[string]any
+	}{
+		{"strict inbound", map[string]any{"strict_inbound_admission": true}},
+		{"entries zero", map[string]any{"group_history_max_entries": 0}},
+		{"entries too big", map[string]any{"group_history_max_entries": 5000}},
+		{"chars not int", map[string]any{"group_history_max_chars": "lots"}},
+		{"chars fractional", map[string]any{"group_history_max_chars": 1.5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := map[string]any{"token": "123:abc", "allow_from": "*", "group_chat_history_share": true}
+			for k, v := range tc.opts {
+				opts[k] = v
+			}
+			if _, err := New(opts); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+	pl, err := New(map[string]any{"token": "123:abc", "allow_from": "*", "group_chat_history_share": true, "group_history_max_entries": int64(20)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if h := pl.(*Platform).groupHistory; h == nil || h.maxEntries != 20 || h.maxChars != defaultGroupHistoryMaxChars {
+		t.Fatalf("unexpected store config: %+v", h)
+	}
+}

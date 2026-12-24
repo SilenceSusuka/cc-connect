@@ -1434,6 +1434,13 @@ app_secret = "your-feishu-app-secret"
 #                             # 设为 "legacy" 可关闭流式 edit。
 # expand_auto_details = false # Set true to start generated Details blocks expanded in new and edited rich messages.
 #                             # 设为 true 时，新消息和编辑后的富文本消息中，自动生成的 Details 区块初始展开。
+# group_chat_history_share = false # Keep group messages not addressed to this bot (requires BotFather privacy mode off)
+#                                   # and attach the ones a session has not seen yet as context-only text when the bot is
+#                                   # next triggered. Messages themselves never trigger a reply. In-memory only; cleared on restart.
+#                                   # 记录未 @ 本 bot 的群消息（需在 BotFather 关闭 privacy mode），下次被触发时把该会话尚未看到的
+#                                   # 部分作为仅供参考的上下文附上；这些消息本身不会触发回复。仅保存在内存，重启后清空。
+# group_history_max_entries = 50    # Messages kept per group/topic (1–1000) / 每个群或话题保留的消息条数
+# group_history_max_chars = 8000    # Max characters attached per turn, newest first (1–200000) / 每轮附带的最大字符数，优先保留最新
 
 # Matrix (uncomment to enable / 取消注释以启用)
 # 1. Create an account on your Matrix homeserver (matrix.org or self-hosted)
