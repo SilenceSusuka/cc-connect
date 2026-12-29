@@ -14,9 +14,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,6 +35,8 @@ const (
 	webhookIdempotencyMax    = 4096
 	webhookQueuePollInterval = 50 * time.Millisecond
 	webhookShellTimeout      = 5 * time.Minute
+	webhookStopWait          = 10 * time.Second
+	webhookFailedDirName     = "failed"
 )
 
 // WebhookCaller is a named credential with optional project/session scope.
@@ -46,27 +51,31 @@ type WebhookCaller struct {
 
 // WebhookOptions configures NewWebhookServer.
 type WebhookOptions struct {
-	Listen     string
-	Port       int
-	Token      string
-	Path       string
-	AllowExec  bool
-	QueueSize  int
-	RatePerMin int
-	Callers    []WebhookCaller
+	Listen      string
+	Port        int
+	Token       string
+	Path        string
+	AllowExec   bool
+	QueueSize   int
+	RatePerMin  int
+	Callers     []WebhookCaller
+	QueueDir    string
+	LegacyToken *bool // nil / true: accept the legacy single token; false: ignore it
 }
 
 // WebhookServer exposes an HTTP endpoint for external systems
 // (git hooks, CI/CD, file watchers, etc.) to trigger agent or shell actions.
 type WebhookServer struct {
-	listen     string
-	port       int
-	token      string
-	path       string
-	allowExec  bool
-	queueSize  int
-	ratePerMin int
-	callers    []WebhookCaller
+	listen      string
+	port        int
+	token       string
+	path        string
+	allowExec   bool
+	queueSize   int
+	ratePerMin  int
+	callers     []WebhookCaller
+	queueDir    string
+	legacyToken bool
 
 	server  *http.Server
 	limiter *RateLimiter
@@ -77,11 +86,22 @@ type WebhookServer struct {
 	queues   map[string]*webhookSessionQueue
 
 	idemMu    sync.Mutex
-	idem      map[string]time.Time
+	idem      map[string]webhookIDState
 	idemOrder []string
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
+
+	persistSeq atomic.Int64
+
+	runningMu sync.Mutex
+	running   []webhookPromptJob
+	runningWG sync.WaitGroup
+}
+
+type webhookIDState struct {
+	expire time.Time
+	state  string
 }
 
 type webhookSessionQueue struct {
@@ -91,11 +111,27 @@ type webhookSessionQueue struct {
 }
 
 type webhookPromptJob struct {
-	engine     *Engine
-	sessionKey string
-	prompt     string
-	silent     bool
-	event      string
+	engine      *Engine
+	sessionKey  string
+	prompt      string
+	silent      bool
+	event       string
+	id          string
+	caller      string
+	project     string
+	persistPath string
+}
+
+// webhookPersistedJob is the on-disk form of an admitted prompt job.
+type webhookPersistedJob struct {
+	Seq        int64  `json:"seq"`
+	ID         string `json:"id,omitempty"`
+	Caller     string `json:"caller"`
+	Event      string `json:"event"`
+	Project    string `json:"project"`
+	SessionKey string `json:"session_key"`
+	Prompt     string `json:"prompt"`
+	Silent     bool   `json:"silent"`
 }
 
 // WebhookRequest is the JSON body for POST /hook.
@@ -115,10 +151,22 @@ type webhookHTTPResponse struct {
 	Status string `json:"status,omitempty"`
 	ID     string `json:"id,omitempty"`
 	Event  string `json:"event,omitempty"`
+	State  string `json:"state,omitempty"`
 	Error  string `json:"error,omitempty"`
 }
 
-var errWebhookAuthRequired = errors.New("webhook: token is required when webhook is enabled")
+var (
+	errWebhookAuthRequired     = errors.New("webhook: token is required when webhook is enabled")
+	errWebhookDuplicateCaller  = errors.New("webhook: duplicate caller name or token")
+	errWebhookQueueFull        = errors.New("webhook: queue full")
+	errWebhookInvalidSession   = errors.New("invalid session_key")
+	errWebhookPlatformNotFound = errors.New("platform not found")
+	errWebhookNoReconstructor  = errors.New("platform does not support proactive messaging")
+)
+
+func webhookLegacyTokenEnabled(v *bool) bool {
+	return v == nil || *v
+}
 
 func NewWebhookServer(opts WebhookOptions) *WebhookServer {
 	port := opts.Port
@@ -145,12 +193,13 @@ func NewWebhookServer(opts WebhookOptions) *WebhookServer {
 		ratePerMin = defaultWebhookRatePerMin
 	}
 
+	legacyToken := webhookLegacyTokenEnabled(opts.LegacyToken)
 	callers := make([]WebhookCaller, 0, len(opts.Callers)+1)
-	if opts.Token != "" {
+	if opts.Token != "" && legacyToken {
 		callers = append(callers, WebhookCaller{
 			Name:      "default",
 			Token:     opts.Token,
-			AllowExec: true, // unrestricted aside from the global allow_exec gate
+			AllowExec: false, // legacy token is never exec-capable
 		})
 	}
 	for _, c := range opts.Callers {
@@ -164,19 +213,21 @@ func NewWebhookServer(opts WebhookOptions) *WebhookServer {
 	}
 
 	return &WebhookServer{
-		listen:     listen,
-		port:       port,
-		token:      opts.Token,
-		path:       path,
-		allowExec:  opts.AllowExec,
-		queueSize:  queueSize,
-		ratePerMin: ratePerMin,
-		callers:    callers,
-		engines:    make(map[string]*Engine),
-		queues:     make(map[string]*webhookSessionQueue),
-		idem:       make(map[string]time.Time),
-		limiter:    NewRateLimiter(ratePerMin, time.Minute),
-		stopCh:     make(chan struct{}),
+		listen:      listen,
+		port:        port,
+		token:       opts.Token,
+		path:        path,
+		allowExec:   opts.AllowExec,
+		queueSize:   queueSize,
+		ratePerMin:  ratePerMin,
+		callers:     callers,
+		queueDir:    strings.TrimSpace(opts.QueueDir),
+		legacyToken: legacyToken,
+		engines:     make(map[string]*Engine),
+		queues:      make(map[string]*webhookSessionQueue),
+		idem:        make(map[string]webhookIDState),
+		limiter:     NewRateLimiter(ratePerMin, time.Minute),
+		stopCh:      make(chan struct{}),
 	}
 }
 
@@ -187,9 +238,6 @@ func (ws *WebhookServer) RegisterEngine(name string, e *Engine) {
 }
 
 func (ws *WebhookServer) hasCredentials() bool {
-	if ws.token != "" {
-		return true
-	}
 	for _, c := range ws.callers {
 		if c.Token != "" {
 			return true
@@ -200,6 +248,10 @@ func (ws *WebhookServer) hasCredentials() bool {
 
 func (ws *WebhookServer) addr() string {
 	return net.JoinHostPort(ws.listen, strconv.Itoa(ws.port))
+}
+
+func (ws *WebhookServer) statusPath() string {
+	return strings.TrimRight(ws.path, "/") + "/status"
 }
 
 func webhookListenIsLoopback(host string) bool {
@@ -220,9 +272,25 @@ func (ws *WebhookServer) Start() error {
 		slog.Error("webhook: token is required when webhook is enabled; server not started")
 		return errWebhookAuthRequired
 	}
+	if err := ws.validateCallers(); err != nil {
+		return err
+	}
+	if ws.legacyToken && ws.token != "" {
+		hasCallers := false
+		for _, c := range ws.callers {
+			if c.Name != "default" {
+				hasCallers = true
+				break
+			}
+		}
+		if hasCallers {
+			slog.Warn("webhook: legacy token is active alongside [[webhook.callers]]; set legacy_token = false after migrating callers")
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(ws.path, ws.handleHook)
+	mux.HandleFunc(ws.statusPath(), ws.handleStatus)
 
 	addr := ws.addr()
 	if !webhookListenIsLoopback(ws.listen) {
@@ -244,12 +312,37 @@ func (ws *WebhookServer) Start() error {
 		return err
 	}
 
+	ws.reloadPersistedJobs()
+
 	go func() {
 		slog.Info("webhook: server started", "addr", addr, "path", ws.path)
 		if err := ws.server.Serve(ln); err != nil && err != http.ErrServerClosed {
 			slog.Error("webhook: server error", "error", err)
 		}
 	}()
+	return nil
+}
+
+func (ws *WebhookServer) validateCallers() error {
+	names := make(map[string]struct{}, len(ws.callers))
+	tokens := make(map[string]string, len(ws.callers))
+	for _, c := range ws.callers {
+		if c.Name != "" {
+			if _, ok := names[c.Name]; ok {
+				slog.Error("webhook: duplicate caller name", "name", c.Name)
+				return fmt.Errorf("%w: name %q", errWebhookDuplicateCaller, c.Name)
+			}
+			names[c.Name] = struct{}{}
+		}
+		if c.Token == "" {
+			continue
+		}
+		if other, ok := tokens[c.Token]; ok {
+			slog.Error("webhook: duplicate caller token", "caller", c.Name, "other", other)
+			return fmt.Errorf("%w: callers %q and %q", errWebhookDuplicateCaller, other, c.Name)
+		}
+		tokens[c.Token] = c.Name
+	}
 	return nil
 }
 
@@ -261,15 +354,64 @@ func (ws *WebhookServer) Stop() {
 		if ws.stopCh != nil {
 			close(ws.stopCh)
 		}
+		if ws.server != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = ws.server.Shutdown(ctx)
+			cancel()
+		}
+		ws.waitRunning(webhookStopWait)
+		ws.auditPendingOnStop()
 		if ws.limiter != nil {
 			ws.limiter.Stop()
 		}
-		if ws.server != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = ws.server.Shutdown(ctx)
-		}
 	})
+}
+
+func (ws *WebhookServer) waitRunning(d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		ws.runningWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+		slog.Warn("webhook: running job did not finish before stop timeout")
+	}
+}
+
+func (ws *WebhookServer) auditPendingOnStop() {
+	seen := make(map[string]struct{})
+	audit := func(job webhookPromptJob) {
+		key := job.caller + "\x00" + job.id + "\x00" + job.persistPath + "\x00" + job.sessionKey
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		ws.audit(job.caller, "", job.event, job.project, job.sessionKey, job.id, "pending_on_stop")
+	}
+
+	ws.queuesMu.Lock()
+	queues := make([]*webhookSessionQueue, 0, len(ws.queues))
+	for _, q := range ws.queues {
+		queues = append(queues, q)
+	}
+	ws.queuesMu.Unlock()
+	for _, q := range queues {
+		q.mu.Lock()
+		items := append([]webhookPromptJob(nil), q.items...)
+		q.mu.Unlock()
+		for _, job := range items {
+			audit(job)
+		}
+	}
+
+	ws.runningMu.Lock()
+	running := append([]webhookPromptJob(nil), ws.running...)
+	ws.runningMu.Unlock()
+	for _, job := range running {
+		audit(job)
+	}
 }
 
 func (ws *WebhookServer) stopped() bool {
@@ -302,8 +444,51 @@ func (ws *WebhookServer) audit(caller, remote, event, project, sessionKey, id, r
 	)
 }
 
+func (ws *WebhookServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	remote := r.RemoteAddr
+	if r.Method != http.MethodGet {
+		ws.audit("", remote, "", "", "", "", "denied method not allowed")
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+
+	caller, deny := ws.authenticate(r)
+	if deny != "" || caller == nil {
+		if deny == "" {
+			deny = "unauthorized"
+		}
+		ws.audit("", remote, "", "", "", "", "denied "+deny)
+		writeWebhookJSON(w, http.StatusUnauthorized, webhookHTTPResponse{Error: deny})
+		return
+	}
+	if caller.HMACSecret != "" {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, webhookMaxBodyBytes))
+		if reason := verifyWebhookHMAC(caller.HMACSecret, r, body); reason != "" {
+			ws.audit(caller.Name, remote, "", "", "", "", "denied "+reason)
+			writeWebhookJSON(w, http.StatusUnauthorized, webhookHTTPResponse{Error: reason})
+			return
+		}
+	}
+
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		ws.audit(caller.Name, remote, "", "", "", "", "denied id required")
+		writeWebhookJSON(w, http.StatusBadRequest, webhookHTTPResponse{Error: "id is required"})
+		return
+	}
+
+	state := ws.lookupJobState(caller.Name, id)
+	ws.audit(caller.Name, remote, "", "", "", id, "status "+state)
+	writeWebhookJSON(w, http.StatusOK, webhookHTTPResponse{ID: id, State: state})
+}
+
 func (ws *WebhookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 	remote := r.RemoteAddr
+	if ws.stopped() {
+		ws.audit("", remote, "", "", "", "", "denied shutting down")
+		writeWebhookJSON(w, http.StatusServiceUnavailable, webhookHTTPResponse{Error: "shutting down"})
+		return
+	}
 	if r.Method != http.MethodPost {
 		ws.audit("", remote, "", "", "", "", "denied method not allowed")
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -396,7 +581,7 @@ func (ws *WebhookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 	engine, projectName, err := ws.resolveEngine(req.Project)
 	if err != nil {
 		ws.audit(caller.Name, remote, eventName, req.Project, req.SessionKey, req.ID, "denied "+err.Error())
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeWebhookJSON(w, http.StatusBadRequest, webhookHTTPResponse{Error: err.Error()})
 		return
 	}
 	if !callerAllowsProject(caller, projectName) {
@@ -405,14 +590,37 @@ func (ws *WebhookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.ID != "" && ws.seenID(caller.Name, req.ID) {
-		ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "duplicate")
-		writeWebhookJSON(w, http.StatusOK, webhookHTTPResponse{Status: "duplicate", ID: req.ID})
+	if err := ws.validateDelivery(engine, req.SessionKey); err != nil {
+		code := http.StatusBadRequest
+		if !errors.Is(err, errWebhookInvalidSession) && !errors.Is(err, errWebhookPlatformNotFound) && !errors.Is(err, errWebhookNoReconstructor) {
+			code = http.StatusBadGateway
+		}
+		ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "denied "+err.Error())
+		writeWebhookJSON(w, code, webhookHTTPResponse{Error: err.Error()})
 		return
 	}
 
+	if ws.stopped() {
+		ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "denied shutting down")
+		writeWebhookJSON(w, http.StatusServiceUnavailable, webhookHTTPResponse{Error: "shutting down"})
+		return
+	}
+
+	if req.ID != "" {
+		reserved, state := ws.tryReserveID(caller.Name, req.ID)
+		if !reserved {
+			ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "duplicate")
+			writeWebhookJSON(w, http.StatusOK, webhookHTTPResponse{Status: "duplicate", ID: req.ID, State: state})
+			return
+		}
+	}
+
 	if req.Exec != "" {
-		go ws.executeShell(engine, req, eventName)
+		ws.setIDState(caller.Name, req.ID, "running")
+		go func() {
+			ws.executeShell(engine, req, eventName)
+			ws.setIDState(caller.Name, req.ID, "done")
+		}()
 		ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "accepted")
 		writeWebhookJSON(w, http.StatusAccepted, webhookHTTPResponse{Status: "accepted", ID: req.ID, Event: eventName})
 		return
@@ -425,10 +633,26 @@ func (ws *WebhookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	status, ok := ws.admitPrompt(engine, req.SessionKey, prompt, req.Silent, eventName)
-	if !ok {
-		ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "denied queue full")
-		writeWebhookJSON(w, http.StatusTooManyRequests, webhookHTTPResponse{Error: "queue full"})
+	job := webhookPromptJob{
+		engine:     engine,
+		sessionKey: req.SessionKey,
+		prompt:     prompt,
+		silent:     req.Silent,
+		event:      eventName,
+		id:         req.ID,
+		caller:     caller.Name,
+		project:    projectName,
+	}
+	status, admitErr := ws.admitPrompt(job)
+	if admitErr != nil {
+		ws.releaseID(caller.Name, req.ID)
+		if errors.Is(admitErr, errWebhookQueueFull) {
+			ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "denied queue full")
+			writeWebhookJSON(w, http.StatusTooManyRequests, webhookHTTPResponse{Error: "queue full"})
+			return
+		}
+		ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "denied "+admitErr.Error())
+		writeWebhookJSON(w, http.StatusInternalServerError, webhookHTTPResponse{Error: admitErr.Error()})
 		return
 	}
 	ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, status)
@@ -531,32 +755,117 @@ func callerAllowsSessionKey(c *WebhookCaller, key string) bool {
 	return false
 }
 
-func (ws *WebhookServer) seenID(caller, id string) bool {
-	key := caller + "\x00" + id
+func webhookIDKey(caller, id string) string {
+	return caller + "\x00" + id
+}
+
+func (ws *WebhookServer) tryReserveID(caller, id string) (reserved bool, state string) {
+	if id == "" {
+		return true, ""
+	}
+	key := webhookIDKey(caller, id)
 	now := time.Now()
 	ws.idemMu.Lock()
 	defer ws.idemMu.Unlock()
 	if ws.idem == nil {
-		ws.idem = make(map[string]time.Time)
+		ws.idem = make(map[string]webhookIDState)
 	}
-	if exp, ok := ws.idem[key]; ok && now.Before(exp) {
-		return true
+	if ent, ok := ws.idem[key]; ok && now.Before(ent.expire) {
+		st := ent.state
+		if st == "" {
+			st = "queued"
+		}
+		return false, st
 	}
-	ws.idem[key] = now.Add(webhookIdempotencyTTL)
+	ws.idem[key] = webhookIDState{expire: now.Add(webhookIdempotencyTTL), state: "queued"}
 	ws.idemOrder = append(ws.idemOrder, key)
 	ws.evictIdemLocked(now)
+	return true, "queued"
+}
+
+func (ws *WebhookServer) releaseID(caller, id string) {
+	if id == "" {
+		return
+	}
+	key := webhookIDKey(caller, id)
+	ws.idemMu.Lock()
+	defer ws.idemMu.Unlock()
+	delete(ws.idem, key)
+}
+
+func (ws *WebhookServer) setIDState(caller, id, state string) {
+	if id == "" {
+		return
+	}
+	key := webhookIDKey(caller, id)
+	now := time.Now()
+	ws.idemMu.Lock()
+	defer ws.idemMu.Unlock()
+	if ws.idem == nil {
+		ws.idem = make(map[string]webhookIDState)
+	}
+	ws.idem[key] = webhookIDState{expire: now.Add(webhookIdempotencyTTL), state: state}
+}
+
+func (ws *WebhookServer) lookupJobState(caller, id string) string {
+	if id == "" {
+		return "unknown"
+	}
+	key := webhookIDKey(caller, id)
+	now := time.Now()
+	ws.idemMu.Lock()
+	if ent, ok := ws.idem[key]; ok && now.Before(ent.expire) {
+		st := ent.state
+		ws.idemMu.Unlock()
+		if st == "" {
+			return "queued"
+		}
+		return st
+	}
+	ws.idemMu.Unlock()
+
+	if ws.jobPersisted(caller, id) {
+		return "queued"
+	}
+	return "unknown"
+}
+
+func (ws *WebhookServer) jobPersisted(caller, id string) bool {
+	if ws.queueDir == "" || id == "" {
+		return false
+	}
+	entries, err := os.ReadDir(ws.queueDir)
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(ws.queueDir, ent.Name()))
+		if err != nil {
+			continue
+		}
+		var job webhookPersistedJob
+		if err := json.Unmarshal(data, &job); err != nil {
+			continue
+		}
+		if job.Caller == caller && job.ID == id {
+			return true
+		}
+	}
 	return false
 }
 
 func (ws *WebhookServer) evictIdemLocked(now time.Time) {
 	for len(ws.idemOrder) > 0 {
 		oldest := ws.idemOrder[0]
-		exp, ok := ws.idem[oldest]
-		if ok && now.Before(exp) && len(ws.idemOrder) <= webhookIdempotencyMax {
+		ent, ok := ws.idem[oldest]
+		if ok && now.Before(ent.expire) && len(ws.idemOrder) <= webhookIdempotencyMax {
 			break
 		}
 		ws.idemOrder = ws.idemOrder[1:]
-		if !ok || !now.Before(exp) || len(ws.idem) > webhookIdempotencyMax {
+		if !ok || !now.Before(ent.expire) || len(ws.idem) > webhookIdempotencyMax {
 			delete(ws.idem, oldest)
 		}
 	}
@@ -583,6 +892,44 @@ func (ws *WebhookServer) resolveEngine(project string) (*Engine, string, error) 
 	return nil, "", fmt.Errorf("project is required (multiple projects configured)")
 }
 
+func platformNameFromSessionKey(sessionKey string) string {
+	if idx := strings.Index(sessionKey, ":"); idx > 0 {
+		return sessionKey[:idx]
+	}
+	return ""
+}
+
+func findPlatformByName(engine *Engine, platformName string) Platform {
+	if engine == nil || platformName == "" {
+		return nil
+	}
+	for _, p := range engine.platformSnapshot() {
+		if p.Name() == platformName {
+			return p
+		}
+	}
+	return nil
+}
+
+func (ws *WebhookServer) validateDelivery(engine *Engine, sessionKey string) error {
+	platformName := platformNameFromSessionKey(sessionKey)
+	if platformName == "" {
+		return errWebhookInvalidSession
+	}
+	targetPlatform := findPlatformByName(engine, platformName)
+	if targetPlatform == nil {
+		return fmt.Errorf("%w: %q", errWebhookPlatformNotFound, platformName)
+	}
+	rc, ok := targetPlatform.(ReplyContextReconstructor)
+	if !ok {
+		return fmt.Errorf("%w: %q", errWebhookNoReconstructor, platformName)
+	}
+	if _, err := rc.ReconstructReplyCtx(BaseKeyForLaneKey(sessionKey)); err != nil {
+		return fmt.Errorf("reconstruct reply context: %w", err)
+	}
+	return nil
+}
+
 func (ws *WebhookServer) promptSession(engine *Engine, sessionKey string) (session *Session, sessions *SessionManager, agent Agent, laneKey string) {
 	baseSessionKey := BaseKeyForLaneKey(sessionKey)
 	laneKey = engine.foregroundLaneKeyForSession(baseSessionKey)
@@ -595,36 +942,66 @@ func (ws *WebhookServer) promptSession(engine *Engine, sessionKey string) (sessi
 	return session, sessions, agent, laneKey
 }
 
-// admitPrompt either starts the prompt immediately or enqueues it. ok is false
-// when the per-session queue is full (HTTP 429).
+func webhookQueueKey(project, laneKey string) string {
+	return project + "|" + laneKey
+}
+
+// admitPrompt either starts the prompt immediately or enqueues it. err is
+// errWebhookQueueFull when the per-session queue is full (HTTP 429).
 //
 // The engine's pendingMessages / drainOrphanedQueue path is for inbound user
 // chat: it shares max_depth (default 5), treats a full queue as a user-facing
 // reply rather than HTTP 429, and is coupled to busy-steer and receipts.
 // Webhook keeps a dedicated FIFO of queue_size and polls TryLock when free.
-func (ws *WebhookServer) admitPrompt(engine *Engine, sessionKey, prompt string, silent bool, event string) (status string, ok bool) {
-	session, _, _, laneKey := ws.promptSession(engine, sessionKey)
-	job := webhookPromptJob{
-		engine:     engine,
-		sessionKey: sessionKey,
-		prompt:     prompt,
-		silent:     silent,
-		event:      event,
-	}
+//
+// Prompt jobs are persisted to queue_dir before this function returns success
+// so a restart can reload them.
+func (ws *WebhookServer) admitPrompt(job webhookPromptJob) (status string, err error) {
+	session, _, _, laneKey := ws.promptSession(job.engine, job.sessionKey)
+	qKey := webhookQueueKey(job.project, laneKey)
 
-	q := ws.queueFor(laneKey)
+	q := ws.queueFor(qKey)
 	q.mu.Lock()
+	canRunNow := false
+	var lockGen uint64
 	if len(q.items) == 0 {
-		lockGen, locked := session.TryLock()
+		var locked bool
+		lockGen, locked = session.TryLock()
 		if locked {
-			q.mu.Unlock()
-			go ws.runLockedPrompt(job, session, lockGen)
-			return "accepted", true
+			canRunNow = true
 		}
 	}
+	if !canRunNow && len(q.items) >= ws.effectiveQueueSize() {
+		q.mu.Unlock()
+		return "", errWebhookQueueFull
+	}
+	q.mu.Unlock()
+
+	path, persistErr := ws.persistJob(job)
+	if persistErr != nil {
+		if canRunNow {
+			session.Unlock(lockGen)
+		}
+		return "", persistErr
+	}
+	job.persistPath = path
+
+	if canRunNow {
+		ws.setIDState(job.caller, job.id, "queued")
+		ws.trackRunning(job)
+		go func() {
+			defer ws.untrackRunning(job)
+			ws.runLockedPrompt(job, session, lockGen)
+		}()
+		return "accepted", nil
+	}
+
+	q = ws.queueFor(qKey)
+	q.mu.Lock()
 	if len(q.items) >= ws.effectiveQueueSize() {
 		q.mu.Unlock()
-		return "", false
+		ws.removePersistedJob(path)
+		return "", errWebhookQueueFull
 	}
 	q.items = append(q.items, job)
 	start := !q.running
@@ -632,75 +1009,20 @@ func (ws *WebhookServer) admitPrompt(engine *Engine, sessionKey, prompt string, 
 		q.running = true
 	}
 	q.mu.Unlock()
+	ws.setIDState(job.caller, job.id, "queued")
 	if start {
-		go ws.drainPromptQueue(laneKey)
+		go ws.drainPromptQueue(qKey)
 	}
-	return "queued", true
+	return "queued", nil
 }
 
-func (ws *WebhookServer) effectiveQueueSize() int {
-	if ws.queueSize <= 0 {
-		return defaultWebhookQueueSize
-	}
-	return ws.queueSize
-}
-
-func (ws *WebhookServer) queueFor(laneKey string) *webhookSessionQueue {
-	ws.queuesMu.Lock()
-	defer ws.queuesMu.Unlock()
-	if ws.queues == nil {
-		ws.queues = make(map[string]*webhookSessionQueue)
-	}
-	q := ws.queues[laneKey]
-	if q == nil {
-		q = &webhookSessionQueue{}
-		ws.queues[laneKey] = q
-	}
-	return q
-}
-
-func (ws *WebhookServer) drainPromptQueue(laneKey string) {
-	for {
-		if ws.stopped() {
-			q := ws.queueFor(laneKey)
-			q.mu.Lock()
-			q.running = false
-			q.mu.Unlock()
-			return
-		}
-		q := ws.queueFor(laneKey)
-		q.mu.Lock()
-		if len(q.items) == 0 {
-			q.running = false
-			q.mu.Unlock()
-			return
-		}
-		job := q.items[0]
-		q.mu.Unlock()
-
-		session, _, _, _ := ws.promptSession(job.engine, job.sessionKey)
-		lockGen, locked := session.TryLock()
-		if !locked {
-			select {
-			case <-ws.stopCh:
-				q.mu.Lock()
-				q.running = false
-				q.mu.Unlock()
-				return
-			case <-time.After(webhookQueuePollInterval):
-			}
-			continue
-		}
-		q.mu.Lock()
-		if len(q.items) > 0 {
-			q.items = q.items[1:]
-		}
-		q.mu.Unlock()
-		ws.runLockedPrompt(job, session, lockGen)
-	}
-}
-
+// executePrompt runs or enqueues a prompt without HTTP admission. Used by
+// tests and any in-process caller that already holds an Engine.
 func (ws *WebhookServer) executePrompt(engine *Engine, sessionKey, prompt string, silent bool, event string) {
+	project := ""
+	if engine != nil {
+		project = engine.name
+	}
 	session, _, _, laneKey := ws.promptSession(engine, sessionKey)
 	job := webhookPromptJob{
 		engine:     engine,
@@ -708,14 +1030,18 @@ func (ws *WebhookServer) executePrompt(engine *Engine, sessionKey, prompt string
 		prompt:     prompt,
 		silent:     silent,
 		event:      event,
+		project:    project,
 	}
-	q := ws.queueFor(laneKey)
+	qKey := webhookQueueKey(project, laneKey)
+	q := ws.queueFor(qKey)
 	q.mu.Lock()
 	if len(q.items) == 0 {
 		lockGen, locked := session.TryLock()
 		if locked {
 			q.mu.Unlock()
+			ws.trackRunning(job)
 			ws.runLockedPrompt(job, session, lockGen)
+			ws.untrackRunning(job)
 			return
 		}
 	}
@@ -731,8 +1057,108 @@ func (ws *WebhookServer) executePrompt(engine *Engine, sessionKey, prompt string
 	}
 	q.mu.Unlock()
 	if start {
-		go ws.drainPromptQueue(laneKey)
+		go ws.drainPromptQueue(qKey)
 	}
+}
+
+func (ws *WebhookServer) effectiveQueueSize() int {
+	if ws.queueSize <= 0 {
+		return defaultWebhookQueueSize
+	}
+	return ws.queueSize
+}
+
+func (ws *WebhookServer) queueFor(key string) *webhookSessionQueue {
+	ws.queuesMu.Lock()
+	defer ws.queuesMu.Unlock()
+	if ws.queues == nil {
+		ws.queues = make(map[string]*webhookSessionQueue)
+	}
+	q := ws.queues[key]
+	if q == nil {
+		q = &webhookSessionQueue{}
+		ws.queues[key] = q
+	}
+	return q
+}
+
+func (ws *WebhookServer) tryRemoveIdleQueue(key string, q *webhookSessionQueue) {
+	ws.queuesMu.Lock()
+	defer ws.queuesMu.Unlock()
+	if ws.queues[key] != q {
+		return
+	}
+	q.mu.Lock()
+	idle := !q.running && len(q.items) == 0
+	q.mu.Unlock()
+	if idle {
+		delete(ws.queues, key)
+	}
+}
+
+func (ws *WebhookServer) drainPromptQueue(qKey string) {
+	for {
+		if ws.stopped() {
+			q := ws.queueFor(qKey)
+			q.mu.Lock()
+			q.running = false
+			q.mu.Unlock()
+			ws.tryRemoveIdleQueue(qKey, q)
+			return
+		}
+		q := ws.queueFor(qKey)
+		q.mu.Lock()
+		if len(q.items) == 0 {
+			q.running = false
+			q.mu.Unlock()
+			ws.tryRemoveIdleQueue(qKey, q)
+			return
+		}
+		job := q.items[0]
+		q.mu.Unlock()
+
+		session, _, _, _ := ws.promptSession(job.engine, job.sessionKey)
+		lockGen, locked := session.TryLock()
+		if !locked {
+			select {
+			case <-ws.stopCh:
+				q.mu.Lock()
+				q.running = false
+				q.mu.Unlock()
+				ws.tryRemoveIdleQueue(qKey, q)
+				return
+			case <-time.After(webhookQueuePollInterval):
+			}
+			continue
+		}
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			q.items = q.items[1:]
+		}
+		q.mu.Unlock()
+		ws.trackRunning(job)
+		ws.runLockedPrompt(job, session, lockGen)
+		ws.untrackRunning(job)
+	}
+}
+
+func (ws *WebhookServer) trackRunning(job webhookPromptJob) {
+	ws.runningWG.Add(1)
+	ws.runningMu.Lock()
+	ws.running = append(ws.running, job)
+	ws.runningMu.Unlock()
+}
+
+func (ws *WebhookServer) untrackRunning(job webhookPromptJob) {
+	ws.runningMu.Lock()
+	for i := range ws.running {
+		if ws.running[i].persistPath == job.persistPath && ws.running[i].caller == job.caller && ws.running[i].id == job.id {
+			ws.running = append(ws.running[:i], ws.running[i+1:]...)
+			break
+		}
+	}
+	ws.runningMu.Unlock()
+	ws.runningWG.Done()
 }
 
 func (ws *WebhookServer) runLockedPrompt(job webhookPromptJob, session *Session, lockGen uint64) {
@@ -742,21 +1168,23 @@ func (ws *WebhookServer) runLockedPrompt(job webhookPromptJob, session *Session,
 	silent := job.silent
 	event := job.event
 
-	platformName := ""
-	if idx := strings.Index(sessionKey, ":"); idx > 0 {
-		platformName = sessionKey[:idx]
+	ws.setIDState(job.caller, job.id, "running")
+	finish := func(ok bool) {
+		if ok {
+			ws.setIDState(job.caller, job.id, "done")
+			ws.removePersistedJob(job.persistPath)
+			return
+		}
+		ws.setIDState(job.caller, job.id, "failed")
+		ws.failPersistedJob(job.persistPath)
 	}
 
-	var targetPlatform Platform
-	for _, p := range engine.platformSnapshot() {
-		if p.Name() == platformName {
-			targetPlatform = p
-			break
-		}
-	}
+	platformName := platformNameFromSessionKey(sessionKey)
+	targetPlatform := findPlatformByName(engine, platformName)
 	if targetPlatform == nil {
 		session.Unlock(lockGen)
 		slog.Error("webhook: platform not found", "event", event, "platform", platformName)
+		finish(false)
 		return
 	}
 
@@ -764,6 +1192,7 @@ func (ws *WebhookServer) runLockedPrompt(job webhookPromptJob, session *Session,
 	if !ok {
 		session.Unlock(lockGen)
 		slog.Error("webhook: platform does not support proactive messaging", "event", event, "platform", platformName)
+		finish(false)
 		return
 	}
 
@@ -771,6 +1200,7 @@ func (ws *WebhookServer) runLockedPrompt(job webhookPromptJob, session *Session,
 	if err != nil {
 		session.Unlock(lockGen)
 		slog.Error("webhook: reconstruct reply context failed", "event", event, "error", err)
+		finish(false)
 		return
 	}
 
@@ -805,22 +1235,14 @@ func (ws *WebhookServer) runLockedPrompt(job webhookPromptJob, session *Session,
 	}
 	engine.processInteractiveMessageWith(targetPlatform, msg, session, agent, sessions, interactiveKey, workspaceDir, baseSessionKey, laneKey, lockGen)
 	slog.Info("webhook: prompt executed", "event", event, "session_key", laneKey)
+	finish(true)
 }
 
 func (ws *WebhookServer) executeShell(engine *Engine, req WebhookRequest, event string) {
 	sessionKey := req.SessionKey
-	platformName := ""
-	if idx := strings.Index(sessionKey, ":"); idx > 0 {
-		platformName = sessionKey[:idx]
-	}
+	platformName := platformNameFromSessionKey(sessionKey)
 
-	var targetPlatform Platform
-	for _, p := range engine.platformSnapshot() {
-		if p.Name() == platformName {
-			targetPlatform = p
-			break
-		}
-	}
+	targetPlatform := findPlatformByName(engine, platformName)
 	if targetPlatform == nil {
 		slog.Error("webhook: platform not found for shell exec", "event", event, "platform", platformName)
 		return
@@ -881,4 +1303,174 @@ func (ws *WebhookServer) executeShell(engine *Engine, req WebhookRequest, event 
 	}
 
 	slog.Info("webhook: shell executed", "event", event, "session_key", sessionKey, "success", execErr == nil)
+}
+
+func (ws *WebhookServer) persistJob(job webhookPromptJob) (string, error) {
+	if ws.queueDir == "" {
+		return "", nil
+	}
+	if err := os.MkdirAll(ws.queueDir, 0o700); err != nil {
+		return "", fmt.Errorf("webhook: create queue dir: %w", err)
+	}
+	seq := ws.persistSeq.Add(1)
+	stored := webhookPersistedJob{
+		Seq:        seq,
+		ID:         job.id,
+		Caller:     job.caller,
+		Event:      job.event,
+		Project:    job.project,
+		SessionKey: job.sessionKey,
+		Prompt:     job.prompt,
+		Silent:     job.silent,
+	}
+	name := fmt.Sprintf("%020d.json", seq)
+	final := filepath.Join(ws.queueDir, name)
+	tmp := final + ".tmp"
+	data, err := json.Marshal(stored)
+	if err != nil {
+		return "", fmt.Errorf("webhook: marshal job: %w", err)
+	}
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("webhook: write job: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("webhook: write job: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("webhook: fsync job: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("webhook: close job: %w", err)
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("webhook: rename job: %w", err)
+	}
+	if dir, err := os.Open(ws.queueDir); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return final, nil
+}
+
+func (ws *WebhookServer) removePersistedJob(path string) {
+	if path == "" {
+		return
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("webhook: remove persisted job", "path", path, "error", err)
+	}
+}
+
+func (ws *WebhookServer) failPersistedJob(path string) {
+	if path == "" || ws.queueDir == "" {
+		return
+	}
+	failedDir := filepath.Join(ws.queueDir, webhookFailedDirName)
+	if err := os.MkdirAll(failedDir, 0o700); err != nil {
+		slog.Warn("webhook: create failed dir", "error", err)
+		return
+	}
+	dest := filepath.Join(failedDir, filepath.Base(path))
+	if err := os.Rename(path, dest); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("webhook: move failed job", "path", path, "error", err)
+	}
+}
+
+func (ws *WebhookServer) reloadPersistedJobs() {
+	if ws.queueDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(ws.queueDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Error("webhook: read queue dir", "dir", ws.queueDir, "error", err)
+		}
+		return
+	}
+	type loaded struct {
+		name string
+		job  webhookPersistedJob
+	}
+	var jobs []loaded
+	var maxSeq int64
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(ws.queueDir, ent.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			slog.Warn("webhook: read persisted job", "path", path, "error", err)
+			continue
+		}
+		var job webhookPersistedJob
+		if err := json.Unmarshal(data, &job); err != nil {
+			slog.Warn("webhook: parse persisted job", "path", path, "error", err)
+			continue
+		}
+		if job.Seq > maxSeq {
+			maxSeq = job.Seq
+		}
+		jobs = append(jobs, loaded{name: ent.Name(), job: job})
+	}
+	if maxSeq > ws.persistSeq.Load() {
+		ws.persistSeq.Store(maxSeq)
+	}
+	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].job.Seq != jobs[j].job.Seq {
+			return jobs[i].job.Seq < jobs[j].job.Seq
+		}
+		return jobs[i].name < jobs[j].name
+	})
+
+	started := make(map[string]bool)
+	for _, item := range jobs {
+		pj := item.job
+		ws.mu.RLock()
+		engine := ws.engines[pj.Project]
+		ws.mu.RUnlock()
+		if engine == nil {
+			slog.Warn("webhook: persisted job project not registered; leaving on disk",
+				"project", pj.Project, "id", pj.ID, "session_key", pj.SessionKey)
+			continue
+		}
+		job := webhookPromptJob{
+			engine:      engine,
+			sessionKey:  pj.SessionKey,
+			prompt:      pj.Prompt,
+			silent:      pj.Silent,
+			event:       pj.Event,
+			id:          pj.ID,
+			caller:      pj.Caller,
+			project:     pj.Project,
+			persistPath: filepath.Join(ws.queueDir, item.name),
+		}
+		if job.id != "" {
+			ws.setIDState(job.caller, job.id, "queued")
+		}
+		_, _, _, laneKey := ws.promptSession(engine, job.sessionKey)
+		qKey := webhookQueueKey(job.project, laneKey)
+		q := ws.queueFor(qKey)
+		q.mu.Lock()
+		q.items = append(q.items, job)
+		start := !q.running
+		if start {
+			q.running = true
+		}
+		q.mu.Unlock()
+		if start && !started[qKey] {
+			started[qKey] = true
+			go ws.drainPromptQueue(qKey)
+		}
+	}
+	if len(jobs) > 0 {
+		slog.Info("webhook: reloaded persisted jobs", "count", len(jobs), "dir", ws.queueDir)
+	}
 }

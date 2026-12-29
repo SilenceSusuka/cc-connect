@@ -110,7 +110,7 @@ func resolveLogMaxSize(flagValue string) (int64, logSizeSource) {
 	return int64(daemon.DefaultLogMaxSize), logSizeSourceDefault
 }
 
-func webhookOptions(cfg config.WebhookConfig) core.WebhookOptions {
+func webhookOptions(cfg config.WebhookConfig, dataDir string) core.WebhookOptions {
 	callers := make([]core.WebhookCaller, 0, len(cfg.Callers))
 	for _, c := range cfg.Callers {
 		callers = append(callers, core.WebhookCaller{
@@ -122,15 +122,21 @@ func webhookOptions(cfg config.WebhookConfig) core.WebhookOptions {
 			HMACSecret:  c.HMACSecret,
 		})
 	}
+	queueDir := strings.TrimSpace(cfg.QueueDir)
+	if queueDir == "" && dataDir != "" {
+		queueDir = filepath.Join(dataDir, "webhook-queue")
+	}
 	return core.WebhookOptions{
-		Listen:     cfg.Listen,
-		Port:       cfg.Port,
-		Token:      cfg.Token,
-		Path:       cfg.Path,
-		AllowExec:  cfg.AllowExec != nil && *cfg.AllowExec,
-		QueueSize:  cfg.QueueSize,
-		RatePerMin: cfg.RatePerMin,
-		Callers:    callers,
+		Listen:      cfg.Listen,
+		Port:        cfg.Port,
+		Token:       cfg.Token,
+		Path:        cfg.Path,
+		AllowExec:   cfg.AllowExec != nil && *cfg.AllowExec,
+		QueueSize:   cfg.QueueSize,
+		RatePerMin:  cfg.RatePerMin,
+		Callers:     callers,
+		QueueDir:    queueDir,
+		LegacyToken: cfg.LegacyToken,
 	}
 }
 
@@ -1178,7 +1184,7 @@ func main() {
 	// Start webhook server if enabled
 	var webhookSrv *core.WebhookServer
 	if cfg.Webhook.Enabled != nil && *cfg.Webhook.Enabled {
-		webhookSrv = core.NewWebhookServer(webhookOptions(cfg.Webhook))
+		webhookSrv = core.NewWebhookServer(webhookOptions(cfg.Webhook, cfg.DataDir))
 		for i, e := range engines {
 			webhookSrv.RegisterEngine(cfg.Projects[i].Name, e)
 		}

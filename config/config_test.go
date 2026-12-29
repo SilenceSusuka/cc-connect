@@ -3981,6 +3981,8 @@ path = "/hooks"
 allow_exec = true
 queue_size = 10
 rate_per_min = 30
+queue_dir = "/tmp/webhook-queue"
+legacy_token = false
 
 [[webhook.callers]]
 name = "ci"
@@ -4019,6 +4021,12 @@ hmac_secret = "hmac-secret"
 	}
 	if wh.RatePerMin != 30 {
 		t.Errorf("RatePerMin = %d, want 30", wh.RatePerMin)
+	}
+	if wh.QueueDir != "/tmp/webhook-queue" {
+		t.Errorf("QueueDir = %q, want /tmp/webhook-queue", wh.QueueDir)
+	}
+	if wh.LegacyToken == nil || *wh.LegacyToken {
+		t.Fatal("expected legacy_token = false")
 	}
 	if len(wh.Callers) != 1 {
 		t.Fatalf("Callers len = %d, want 1", len(wh.Callers))

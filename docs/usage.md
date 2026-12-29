@@ -1377,7 +1377,7 @@ The shell configuration applies to all command execution in cc-connect:
 - **`/shell` command** — interactive shell commands from chat
 - **Cron exec jobs** — `[[cron]]` entries with `exec` field
 - **Hooks** — `[[hooks]]` entries with `type = "command"`
-- **Webhook exec** — webhook requests with `exec` field (disabled unless `[webhook] allow_exec = true`)
+- **Webhook exec** — webhook requests with `exec` field (disabled unless `[webhook] allow_exec = true`; the legacy single `token` caller is never exec-capable)
 
 ---
 
@@ -1663,7 +1663,7 @@ Full protocol reference: [bridge-protocol.md](./bridge-protocol.md)
 |---------|-------------|--------------|
 | Management (Web UI + API) | 9820 | `[management]` |
 | Bridge (WebSocket + REST) | 9810 | `[bridge]` |
-| HTTP webhook (prompts / optional exec) | 9111 | `[webhook]` (listens on `127.0.0.1` by default) |
+| HTTP webhook (prompts / optional exec) | 9111 | `[webhook]` (listens on `127.0.0.1` by default; prompt jobs persist under `<data_dir>/webhook-queue`; `GET /hook/status?id=`) |
 
 ---
 
