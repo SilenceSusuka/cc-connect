@@ -709,3 +709,19 @@ func TestRunTopLevelCommandUnknown(t *testing.T) {
 		t.Fatal("runTopLevelCommand() handled unknown command")
 	}
 }
+
+func TestParseWebhookDuration(t *testing.T) {
+	def := 7 * 24 * time.Hour
+	if got := parseWebhookDuration("", def); got != def {
+		t.Errorf("empty = %s, want default", got)
+	}
+	if got := parseWebhookDuration("6h", def); got != 6*time.Hour {
+		t.Errorf("6h = %s", got)
+	}
+	if got := parseWebhookDuration("7d", def); got != 7*24*time.Hour {
+		t.Errorf("7d = %s, want 7 days", got)
+	}
+	if got := parseWebhookDuration("nope", def); got != def {
+		t.Errorf("invalid = %s, want default", got)
+	}
+}

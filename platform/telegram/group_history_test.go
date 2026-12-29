@@ -1,10 +1,16 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,12 +25,16 @@ const testGroupID int64 = -1001
 func resetSharedGroupHistory(t *testing.T) {
 	t.Helper()
 	sharedGroupHistoryMu.Lock()
+	old := sharedGroupHistory
 	sharedGroupHistory = nil
 	sharedGroupHistoryMu.Unlock()
+	stopGroupHistoryStore(old)
 	t.Cleanup(func() {
 		sharedGroupHistoryMu.Lock()
+		cur := sharedGroupHistory
 		sharedGroupHistory = nil
 		sharedGroupHistoryMu.Unlock()
+		stopGroupHistoryStore(cur)
 	})
 }
 
@@ -439,5 +449,319 @@ func TestGroupHistoryOutboundIgnoresPrivateChats(t *testing.T) {
 	}
 	if len(home.groupHistory.scopes) != 0 {
 		t.Fatal("private-chat sends must not be recorded")
+	}
+}
+
+func readGroupHistoryJSONL(t *testing.T, dir string, chatID int64) []groupHistoryLogLine {
+	t.Helper()
+	if sharedGroupHistory != nil {
+		sharedGroupHistory.syncLog()
+	}
+	path := filepath.Join(dir, strconv.FormatInt(chatID, 10), time.Now().UTC().Format("2006-01-02")+".jsonl")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	var out []groupHistoryLogLine
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec groupHistoryLogLine
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("parse %q: %v", line, err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func TestGroupHistoryJSONLDisabledByDefault(t *testing.T) {
+	p, _ := newHistoryPlatform(t, nil)
+	if p.groupHistory == nil || p.groupHistory.logDir != "" {
+		t.Fatal("JSONL log must be disabled unless group_history_log_dir is set")
+	}
+	dir := t.TempDir()
+	p.handleMessage(context.Background(), groupMsg(alice, "chatter"))
+	if entries, err := os.ReadDir(dir); err != nil {
+		t.Fatal(err)
+	} else if len(entries) != 0 {
+		t.Fatalf("no log dir configured, but %v was written", entries)
+	}
+}
+
+func TestGroupHistoryJSONLDedupAcrossPlatforms(t *testing.T) {
+	dir := t.TempDir()
+	home, _ := newHistoryPlatform(t, map[string]any{"group_history_log_dir": dir})
+	search, _ := newHistoryBot(t, nil, 43, "searchbot")
+	if search.groupHistory != home.groupHistory {
+		t.Fatal("expected shared store")
+	}
+	ctx := context.Background()
+	m := groupMsg(alice, "hello both")
+	home.handleMessage(ctx, m)
+	search.handleMessage(ctx, m)
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	if len(lines) != 1 {
+		t.Fatalf("dedup across bots should write one jsonl line, got %d %#v", len(lines), lines)
+	}
+	if lines[0].Op != "msg" || lines[0].MsgID != m.ID || lines[0].ChatID != strconv.FormatInt(testGroupID, 10) {
+		t.Fatalf("line = %#v", lines[0])
+	}
+	if lines[0].SenderID != strconv.FormatInt(alice.ID, 10) || lines[0].Text == "" {
+		t.Fatalf("expected sender_id and text, got %#v", lines[0])
+	}
+	if _, err := time.Parse(time.RFC3339, lines[0].TS); err != nil {
+		t.Fatalf("ts not RFC3339: %q", lines[0].TS)
+	}
+}
+
+func TestGroupHistoryJSONLEditAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	home, homeGot := newHistoryPlatform(t, map[string]any{"group_history_log_dir": dir})
+	home.httpClient = &http.Client{Transport: &richStub{}}
+	ctx := context.Background()
+	home.handleMessage(ctx, groupMsg(alice, "@mybot go"))
+	h, err := home.SendPreviewStart(ctx, (*homeGot)[0].ReplyCtx, "stale preview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := home.UpdateMessage(ctx, h, "final answer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := home.DeletePreviewMessage(ctx, h); err != nil {
+		t.Fatal(err)
+	}
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	ops := make([]string, 0, len(lines))
+	for _, l := range lines {
+		ops = append(ops, l.Op)
+	}
+	joined := strings.Join(ops, ",")
+	if !strings.Contains(joined, "msg") || !strings.Contains(joined, "edit") || !strings.Contains(joined, "delete") {
+		t.Fatalf("expected msg/edit/delete lines, got %v", lines)
+	}
+	var sawEdit, sawDelete bool
+	for _, l := range lines {
+		if l.Op == "edit" && strings.Contains(l.Text, "final answer") {
+			sawEdit = true
+		}
+		if l.Op == "delete" && l.MsgID > 0 && l.Text == "" {
+			sawDelete = true
+		}
+	}
+	if !sawEdit || !sawDelete {
+		t.Fatalf("edit/delete payload mismatch: %#v", lines)
+	}
+}
+
+func TestGroupHistoryJSONLChatFilter(t *testing.T) {
+	dir := t.TempDir()
+	p, _ := newHistoryPlatform(t, map[string]any{
+		"group_history_log_dir":   dir,
+		"group_history_log_chats": []string{strconv.FormatInt(testGroupID, 10)},
+	})
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "keep me"))
+	other := groupMsg(alice, "skip me")
+	other.Chat.ID = -9999
+	p.handleMessage(ctx, other)
+	if lines := readGroupHistoryJSONL(t, dir, testGroupID); len(lines) != 1 || !strings.Contains(lines[0].Text, "keep me") {
+		t.Fatalf("allowed chat: %#v", lines)
+	}
+	if lines := readGroupHistoryJSONL(t, dir, -9999); len(lines) != 0 {
+		t.Fatalf("filtered chat should not be logged: %#v", lines)
+	}
+}
+
+func TestGroupHistoryJSONLWriteErrorDoesNotBlock(t *testing.T) {
+	notDir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notDir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	p, got := newHistoryPlatform(t, map[string]any{"group_history_log_dir": notDir})
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "background"))
+	p.handleMessage(ctx, groupMsg(bob, "@mybot hi"))
+	if len(*got) != 1 {
+		t.Fatalf("message handling must continue after log write error, dispatched=%d", len(*got))
+	}
+}
+
+func TestGroupHistoryJSONLDirMismatchWarns(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	home, _ := newHistoryPlatform(t, map[string]any{"group_history_log_dir": dir1})
+	_, _ = newHistoryBot(t, map[string]any{"group_history_log_dir": dir2}, 43, "searchbot")
+	home.handleMessage(context.Background(), groupMsg(alice, "only once"))
+	if !strings.Contains(logs.String(), "group_history_log_dir") {
+		t.Fatalf("expected WARN about disagreeing dirs, logs=%s", logs.String())
+	}
+	if lines := readGroupHistoryJSONL(t, dir1, testGroupID); len(lines) != 1 {
+		t.Fatalf("first dir should receive the log, got %#v", lines)
+	}
+	if lines := readGroupHistoryJSONL(t, dir2, testGroupID); len(lines) != 0 {
+		t.Fatalf("second dir must be ignored, got %#v", lines)
+	}
+}
+
+func TestRedactGroupHistoryText(t *testing.T) {
+	botTok := "12345678:" + strings.Repeat("A", 35)
+	in := strings.Join([]string{
+		"bot " + botTok,
+		"key sk-ant-api03-secretvalue",
+		"ghp_abcdefghijklmnop",
+		"github_pat_abcDEF123",
+		"hf_abc123xyz",
+		"xoxb-1234-abcd",
+		"Authorization: Bearer abc.def-ghi",
+		"password=hunter2 token=xyz key=abc secret=shh",
+		"https://user:pass@example.com/x",
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+	}, "\n")
+	out := redactGroupHistoryText(in)
+	for _, leak := range []string{botTok, "sk-ant-api03-secretvalue", "ghp_abcdefghijklmnop", "github_pat_abcDEF123", "hf_abc123xyz", "xoxb-1234-abcd", "abc.def-ghi", "hunter2", "user:pass@"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("leaked %q in %q", leak, out)
+		}
+	}
+	if !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED], got %q", out)
+	}
+}
+
+func TestGroupHistoryJSONLRedactsSecrets(t *testing.T) {
+	dir := t.TempDir()
+	p, _ := newHistoryPlatform(t, map[string]any{"group_history_log_dir": dir})
+	botTok := "123456789:" + strings.Repeat("B", 35)
+	p.handleMessage(context.Background(), groupMsg(alice, "here is "+botTok+" and sk-live-abc"))
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	if len(lines) != 1 {
+		t.Fatalf("lines = %#v", lines)
+	}
+	if strings.Contains(lines[0].Text, botTok) || strings.Contains(lines[0].Text, "sk-live-abc") {
+		t.Fatalf("secret leaked: %#v", lines[0])
+	}
+	if !strings.Contains(lines[0].Text, "[REDACTED]") {
+		t.Fatalf("expected redaction, got %#v", lines[0])
+	}
+}
+
+func TestGroupHistoryJSONLRedactCanBeDisabled(t *testing.T) {
+	dir := t.TempDir()
+	p, _ := newHistoryPlatform(t, map[string]any{
+		"group_history_log_dir":    dir,
+		"group_history_log_redact": false,
+	})
+	p.handleMessage(context.Background(), groupMsg(alice, "sk-keep-this"))
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	if len(lines) != 1 || !strings.Contains(lines[0].Text, "sk-keep-this") {
+		t.Fatalf("redact=false should keep text, got %#v", lines)
+	}
+}
+
+func TestGroupHistoryJSONLSkipsUnauthorized(t *testing.T) {
+	dir := t.TempDir()
+	p, got := newHistoryPlatform(t, map[string]any{"group_history_log_dir": dir})
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(mallory, "secret from mallory"))
+	p.handleMessage(ctx, groupMsg(alice, "from alice"))
+	if len(*got) != 0 {
+		t.Fatalf("undirected must not dispatch, got %d", len(*got))
+	}
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	for _, l := range lines {
+		if strings.Contains(l.Text, "mallory") || l.SenderID == strconv.FormatInt(mallory.ID, 10) {
+			t.Fatalf("unauthorized user was logged: %#v", lines)
+		}
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0].Text, "from alice") {
+		t.Fatalf("expected only alice, got %#v", lines)
+	}
+}
+
+func TestGroupHistoryJSONLUnauthorizedWhenEnabled(t *testing.T) {
+	dir := t.TempDir()
+	p, _ := newHistoryPlatform(t, map[string]any{
+		"group_history_log_dir":          dir,
+		"group_history_log_unauthorized": true,
+	})
+	p.handleMessage(context.Background(), groupMsg(mallory, "mallory chatter"))
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	if len(lines) != 1 || !strings.Contains(lines[0].Text, "mallory chatter") {
+		t.Fatalf("unauthorized logging enabled, got %#v", lines)
+	}
+}
+
+func TestGroupHistoryLogRetentionDeletesOldDays(t *testing.T) {
+	dir := t.TempDir()
+	chatDir := filepath.Join(dir, strconv.FormatInt(testGroupID, 10))
+	if err := os.MkdirAll(chatDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldDay := time.Now().UTC().Add(-10 * 24 * time.Hour).Format("2006-01-02")
+	oldPath := filepath.Join(chatDir, oldDay+".jsonl")
+	if err := os.WriteFile(oldPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := newHistoryPlatform(t, map[string]any{
+		"group_history_log_dir":       dir,
+		"group_history_log_retention": "7d",
+	})
+	p.groupHistory.syncLog()
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Fatalf("old day file should be pruned, err=%v", err)
+	}
+}
+
+func TestGroupHistoryLogMaxMBDeletesOldest(t *testing.T) {
+	dir := t.TempDir()
+	p, _ := newHistoryPlatform(t, map[string]any{"group_history_log_dir": dir})
+	s := p.groupHistory
+	s.mu.Lock()
+	s.logRetention = 0
+	s.logMaxBytes = 50
+	s.mu.Unlock()
+	chatDir := filepath.Join(dir, strconv.FormatInt(testGroupID, 10))
+	if err := os.MkdirAll(chatDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(chatDir, "2020-01-01.jsonl")
+	newer := filepath.Join(chatDir, "2020-01-02.jsonl")
+	payload := strings.Repeat("x", 40)
+	if err := os.WriteFile(old, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newer, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.pruneLogs()
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatal("oldest file should be deleted to fit max bytes")
+	}
+	if _, err := os.Stat(newer); err != nil {
+		t.Fatalf("newer file should remain: %v", err)
+	}
+}
+
+func TestGroupHistoryLogDropsWhenFull(t *testing.T) {
+	s := newGroupHistoryStore(10)
+	s.logCh = make(chan groupHistoryLogJob, 1)
+	s.logCh <- groupHistoryLogJob{line: []byte("full\n")}
+	s.enqueueLog(groupHistoryLogJob{line: []byte("dropped\n")})
+	if s.logDrops.Load() != 1 {
+		t.Fatalf("drops = %d, want 1", s.logDrops.Load())
 	}
 }

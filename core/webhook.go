@@ -24,19 +24,26 @@ import (
 )
 
 const (
-	defaultWebhookListen     = "127.0.0.1"
-	defaultWebhookPort       = 9111
-	defaultWebhookPath       = "/hook"
-	defaultWebhookQueueSize  = 20
-	defaultWebhookRatePerMin = 60
-	webhookMaxBodyBytes      = 1 << 20
-	webhookHMACMaxSkew       = 300 * time.Second
-	webhookIdempotencyTTL    = 10 * time.Minute
-	webhookIdempotencyMax    = 4096
-	webhookQueuePollInterval = 50 * time.Millisecond
-	webhookShellTimeout      = 5 * time.Minute
-	webhookStopWait          = 10 * time.Second
-	webhookFailedDirName     = "failed"
+	defaultWebhookListen          = "127.0.0.1"
+	defaultWebhookPort            = 9111
+	defaultWebhookPath            = "/hook"
+	defaultWebhookQueueSize       = 20
+	defaultWebhookRatePerMin      = 60
+	webhookMaxBodyBytes           = 1 << 20
+	webhookHMACMaxSkew            = 300 * time.Second
+	defaultWebhookIdempotencyTTL  = 6 * time.Hour
+	defaultWebhookFailedRetention = 7 * 24 * time.Hour
+	webhookIdempotencyMax         = 4096
+	webhookQueuePollInterval      = 50 * time.Millisecond
+	webhookShellTimeout           = 5 * time.Minute
+	webhookStopWait               = 10 * time.Second
+	webhookFailedDirName          = "failed"
+	webhookQuarantineDirName      = "quarantine"
+	webhookRetentionInterval      = time.Hour
+	webhookOwnerDirPerm           = os.FileMode(0o700)
+	webhookOwnerFilePerm          = os.FileMode(0o600)
+	webhookPendingState           = "pending"
+	webhookDuplicateWait          = 5 * time.Second
 )
 
 // WebhookCaller is a named credential with optional project/session scope.
@@ -51,31 +58,35 @@ type WebhookCaller struct {
 
 // WebhookOptions configures NewWebhookServer.
 type WebhookOptions struct {
-	Listen      string
-	Port        int
-	Token       string
-	Path        string
-	AllowExec   bool
-	QueueSize   int
-	RatePerMin  int
-	Callers     []WebhookCaller
-	QueueDir    string
-	LegacyToken *bool // nil / true: accept the legacy single token; false: ignore it
+	Listen          string
+	Port            int
+	Token           string
+	Path            string
+	AllowExec       bool
+	QueueSize       int
+	RatePerMin      int
+	Callers         []WebhookCaller
+	QueueDir        string
+	LegacyToken     *bool // nil / true: accept the legacy single token; false: ignore it
+	IdempotencyTTL  time.Duration
+	FailedRetention time.Duration
 }
 
 // WebhookServer exposes an HTTP endpoint for external systems
 // (git hooks, CI/CD, file watchers, etc.) to trigger agent or shell actions.
 type WebhookServer struct {
-	listen      string
-	port        int
-	token       string
-	path        string
-	allowExec   bool
-	queueSize   int
-	ratePerMin  int
-	callers     []WebhookCaller
-	queueDir    string
-	legacyToken bool
+	listen          string
+	port            int
+	token           string
+	path            string
+	allowExec       bool
+	queueSize       int
+	ratePerMin      int
+	callers         []WebhookCaller
+	queueDir        string
+	legacyToken     bool
+	idempotencyTTL  time.Duration
+	failedRetention time.Duration
 
 	server  *http.Server
 	limiter *RateLimiter
@@ -88,6 +99,11 @@ type WebhookServer struct {
 	idemMu    sync.Mutex
 	idem      map[string]webhookIDState
 	idemOrder []string
+
+	// persistHold, when non-nil, blocks persistJob until the channel is closed.
+	// Tests use it to prove a duplicate waits until the first job is durable.
+	persistHold    <-chan struct{}
+	persistEntered chan struct{} // closed when persistJob hits persistHold
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -102,6 +118,7 @@ type WebhookServer struct {
 type webhookIDState struct {
 	expire time.Time
 	state  string
+	ready  chan struct{} // closed when pending is persisted (queued) or released
 }
 
 type webhookSessionQueue struct {
@@ -132,6 +149,7 @@ type webhookPersistedJob struct {
 	SessionKey string `json:"session_key"`
 	Prompt     string `json:"prompt"`
 	Silent     bool   `json:"silent"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 // WebhookRequest is the JSON body for POST /hook.
@@ -194,6 +212,14 @@ func NewWebhookServer(opts WebhookOptions) *WebhookServer {
 	}
 
 	legacyToken := webhookLegacyTokenEnabled(opts.LegacyToken)
+	idempotencyTTL := opts.IdempotencyTTL
+	if idempotencyTTL <= 0 {
+		idempotencyTTL = defaultWebhookIdempotencyTTL
+	}
+	failedRetention := opts.FailedRetention
+	if failedRetention <= 0 {
+		failedRetention = defaultWebhookFailedRetention
+	}
 	callers := make([]WebhookCaller, 0, len(opts.Callers)+1)
 	if opts.Token != "" && legacyToken {
 		callers = append(callers, WebhookCaller{
@@ -213,21 +239,23 @@ func NewWebhookServer(opts WebhookOptions) *WebhookServer {
 	}
 
 	return &WebhookServer{
-		listen:      listen,
-		port:        port,
-		token:       opts.Token,
-		path:        path,
-		allowExec:   opts.AllowExec,
-		queueSize:   queueSize,
-		ratePerMin:  ratePerMin,
-		callers:     callers,
-		queueDir:    strings.TrimSpace(opts.QueueDir),
-		legacyToken: legacyToken,
-		engines:     make(map[string]*Engine),
-		queues:      make(map[string]*webhookSessionQueue),
-		idem:        make(map[string]webhookIDState),
-		limiter:     NewRateLimiter(ratePerMin, time.Minute),
-		stopCh:      make(chan struct{}),
+		listen:          listen,
+		port:            port,
+		token:           opts.Token,
+		path:            path,
+		allowExec:       opts.AllowExec,
+		queueSize:       queueSize,
+		ratePerMin:      ratePerMin,
+		callers:         callers,
+		queueDir:        strings.TrimSpace(opts.QueueDir),
+		legacyToken:     legacyToken,
+		idempotencyTTL:  idempotencyTTL,
+		failedRetention: failedRetention,
+		engines:         make(map[string]*Engine),
+		queues:          make(map[string]*webhookSessionQueue),
+		idem:            make(map[string]webhookIDState),
+		limiter:         NewRateLimiter(ratePerMin, time.Minute),
+		stopCh:          make(chan struct{}),
 	}
 }
 
@@ -312,7 +340,9 @@ func (ws *WebhookServer) Start() error {
 		return err
 	}
 
+	ws.prepareQueueDir()
 	ws.reloadPersistedJobs()
+	go ws.retentionLoop()
 
 	go func() {
 		slog.Info("webhook: server started", "addr", addr, "path", ws.path)
@@ -461,6 +491,12 @@ func (ws *WebhookServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeWebhookJSON(w, http.StatusUnauthorized, webhookHTTPResponse{Error: deny})
 		return
 	}
+	if ws.limiter != nil && !ws.limiter.Allow(caller.Name) {
+		ws.audit(caller.Name, remote, "", "", "", "", "denied rate limited")
+		writeWebhookJSON(w, http.StatusTooManyRequests, webhookHTTPResponse{Error: "rate limited"})
+		return
+	}
+
 	if caller.HMACSecret != "" {
 		body, _ := io.ReadAll(io.LimitReader(r.Body, webhookMaxBodyBytes))
 		if reason := verifyWebhookHMAC(caller.HMACSecret, r, body); reason != "" {
@@ -609,6 +645,19 @@ func (ws *WebhookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 	if req.ID != "" {
 		reserved, state := ws.tryReserveID(caller.Name, req.ID)
 		if !reserved {
+			// 409 in_progress means the first request's job is persisted and
+			// queued/running. A duplicate must not see 409 until then; tryReserveID
+			// waits up to webhookDuplicateWait for that outcome.
+			if state == webhookPendingState {
+				ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "denied idempotency pending")
+				writeWebhookJSON(w, http.StatusServiceUnavailable, webhookHTTPResponse{Error: "idempotency pending"})
+				return
+			}
+			if webhookStateInProgress(state) {
+				ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "in_progress")
+				writeWebhookJSON(w, http.StatusConflict, webhookHTTPResponse{Status: "in_progress", ID: req.ID, State: state})
+				return
+			}
 			ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, "duplicate")
 			writeWebhookJSON(w, http.StatusOK, webhookHTTPResponse{Status: "duplicate", ID: req.ID, State: state})
 			return
@@ -656,7 +705,7 @@ func (ws *WebhookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.audit(caller.Name, remote, eventName, projectName, req.SessionKey, req.ID, status)
-	writeWebhookJSON(w, http.StatusAccepted, webhookHTTPResponse{Status: status, ID: req.ID, Event: eventName})
+	writeWebhookJSON(w, http.StatusAccepted, webhookHTTPResponse{Status: status, ID: req.ID, Event: eventName, State: "queued"})
 }
 
 func verifyWebhookHMAC(secret string, r *http.Request, body []byte) string {
@@ -759,28 +808,106 @@ func webhookIDKey(caller, id string) string {
 	return caller + "\x00" + id
 }
 
+func webhookStateInProgress(state string) bool {
+	return state == "queued" || state == "running"
+}
+
+func webhookStateTerminal(state string) bool {
+	switch state {
+	case "done", "failed", "quarantined", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+// webhookStateRank is used to keep idempotency transitions monotonic:
+// pending → queued → running → terminal. running → queued is allowed only
+// for a retryable deferral. Never go back from running/terminal to queued
+// otherwise (a late "queued" write must not clobber done).
+func webhookStateRank(state string) int {
+	switch webhookNormalizeState(state) {
+	case webhookPendingState:
+		return 0
+	case "queued":
+		return 1
+	case "running":
+		return 2
+	case "done", "failed", "quarantined", "cancelled":
+		return 3
+	default:
+		return 0
+	}
+}
+
+func webhookStateCanApply(from, to string) bool {
+	from, to = webhookNormalizeState(from), webhookNormalizeState(to)
+	if from == "" || from == webhookPendingState || from == to {
+		return true
+	}
+	if webhookStateRank(to) > webhookStateRank(from) {
+		return true
+	}
+	return from == "running" && to == "queued"
+}
+
+func webhookNormalizeState(state string) string {
+	if state == "" {
+		return "queued"
+	}
+	return state
+}
+
 func (ws *WebhookServer) tryReserveID(caller, id string) (reserved bool, state string) {
 	if id == "" {
 		return true, ""
 	}
 	key := webhookIDKey(caller, id)
-	now := time.Now()
-	ws.idemMu.Lock()
-	defer ws.idemMu.Unlock()
-	if ws.idem == nil {
-		ws.idem = make(map[string]webhookIDState)
-	}
-	if ent, ok := ws.idem[key]; ok && now.Before(ent.expire) {
-		st := ent.state
-		if st == "" {
-			st = "queued"
+	deadline := time.Now().Add(webhookDuplicateWait)
+	for {
+		now := time.Now()
+		ws.idemMu.Lock()
+		if ws.idem == nil {
+			ws.idem = make(map[string]webhookIDState)
 		}
-		return false, st
+		if ent, ok := ws.idem[key]; ok {
+			st := webhookNormalizeState(ent.state)
+			if st == webhookPendingState {
+				ready := ent.ready
+				ws.idemMu.Unlock()
+				if ready == nil {
+					return false, webhookPendingState
+				}
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					return false, webhookPendingState
+				}
+				timer := time.NewTimer(remaining)
+				select {
+				case <-ready:
+					timer.Stop()
+					continue
+				case <-timer.C:
+					return false, webhookPendingState
+				}
+			}
+			if webhookStateInProgress(st) {
+				ws.idemMu.Unlock()
+				return false, st
+			}
+			if webhookStateTerminal(st) && (ent.expire.IsZero() || now.Before(ent.expire)) {
+				ws.idemMu.Unlock()
+				return false, st
+			}
+		}
+		ws.rememberIDLocked(key, webhookPendingState, time.Time{})
+		ent := ws.idem[key]
+		ent.ready = make(chan struct{})
+		ws.idem[key] = ent
+		ws.evictIdemLocked(now)
+		ws.idemMu.Unlock()
+		return true, webhookPendingState
 	}
-	ws.idem[key] = webhookIDState{expire: now.Add(webhookIdempotencyTTL), state: "queued"}
-	ws.idemOrder = append(ws.idemOrder, key)
-	ws.evictIdemLocked(now)
-	return true, "queued"
 }
 
 func (ws *WebhookServer) releaseID(caller, id string) {
@@ -790,6 +917,9 @@ func (ws *WebhookServer) releaseID(caller, id string) {
 	key := webhookIDKey(caller, id)
 	ws.idemMu.Lock()
 	defer ws.idemMu.Unlock()
+	if ent, ok := ws.idem[key]; ok {
+		ws.closePendingReadyLocked(ent)
+	}
 	delete(ws.idem, key)
 }
 
@@ -801,10 +931,47 @@ func (ws *WebhookServer) setIDState(caller, id, state string) {
 	now := time.Now()
 	ws.idemMu.Lock()
 	defer ws.idemMu.Unlock()
+	if existing, ok := ws.idem[key]; ok && !webhookStateCanApply(existing.state, state) {
+		return
+	}
+	expire := time.Time{}
+	if webhookStateTerminal(state) {
+		expire = now.Add(ws.effectiveIdempotencyTTL())
+	}
+	ws.rememberIDLocked(key, state, expire)
+}
+
+func (ws *WebhookServer) closePendingReadyLocked(ent webhookIDState) {
+	if ent.ready != nil {
+		select {
+		case <-ent.ready:
+		default:
+			close(ent.ready)
+		}
+	}
+}
+
+func (ws *WebhookServer) rememberIDLocked(key, state string, expire time.Time) {
 	if ws.idem == nil {
 		ws.idem = make(map[string]webhookIDState)
 	}
-	ws.idem[key] = webhookIDState{expire: now.Add(webhookIdempotencyTTL), state: state}
+	prev, exists := ws.idem[key]
+	if !exists {
+		ws.idemOrder = append(ws.idemOrder, key)
+	}
+	ent := webhookIDState{expire: expire, state: webhookNormalizeState(state), ready: prev.ready}
+	if exists && prev.state == webhookPendingState && state != webhookPendingState {
+		ws.closePendingReadyLocked(prev)
+		ent.ready = nil
+	}
+	ws.idem[key] = ent
+}
+
+func (ws *WebhookServer) effectiveIdempotencyTTL() time.Duration {
+	if ws.idempotencyTTL <= 0 {
+		return defaultWebhookIdempotencyTTL
+	}
+	return ws.idempotencyTTL
 }
 
 func (ws *WebhookServer) lookupJobState(caller, id string) string {
@@ -814,27 +981,46 @@ func (ws *WebhookServer) lookupJobState(caller, id string) string {
 	key := webhookIDKey(caller, id)
 	now := time.Now()
 	ws.idemMu.Lock()
-	if ent, ok := ws.idem[key]; ok && now.Before(ent.expire) {
-		st := ent.state
-		ws.idemMu.Unlock()
-		if st == "" {
-			return "queued"
+	if ent, ok := ws.idem[key]; ok {
+		st := webhookNormalizeState(ent.state)
+		if st == webhookPendingState {
+			ws.idemMu.Unlock()
+			if disk := ws.diskJobState(caller, id); disk != "" {
+				return disk
+			}
+			return "unknown"
 		}
-		return st
+		if webhookStateInProgress(st) || ent.expire.IsZero() || now.Before(ent.expire) {
+			ws.idemMu.Unlock()
+			return st
+		}
 	}
 	ws.idemMu.Unlock()
 
-	if ws.jobPersisted(caller, id) {
-		return "queued"
+	if state := ws.diskJobState(caller, id); state != "" {
+		return state
 	}
 	return "unknown"
 }
 
-func (ws *WebhookServer) jobPersisted(caller, id string) bool {
+func (ws *WebhookServer) diskJobState(caller, id string) string {
 	if ws.queueDir == "" || id == "" {
-		return false
+		return ""
 	}
-	entries, err := os.ReadDir(ws.queueDir)
+	if ws.jobFileMatches(ws.queueDir, caller, id) {
+		return "queued"
+	}
+	if ws.jobFileMatches(filepath.Join(ws.queueDir, webhookFailedDirName), caller, id) {
+		return "failed"
+	}
+	if ws.jobFileMatches(filepath.Join(ws.queueDir, webhookQuarantineDirName), caller, id) {
+		return "quarantined"
+	}
+	return ""
+}
+
+func (ws *WebhookServer) jobFileMatches(dir, caller, id string) bool {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return false
 	}
@@ -842,7 +1028,7 @@ func (ws *WebhookServer) jobPersisted(caller, id string) bool {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(ws.queueDir, ent.Name()))
+		data, err := os.ReadFile(filepath.Join(dir, ent.Name()))
 		if err != nil {
 			continue
 		}
@@ -858,17 +1044,27 @@ func (ws *WebhookServer) jobPersisted(caller, id string) bool {
 }
 
 func (ws *WebhookServer) evictIdemLocked(now time.Time) {
-	for len(ws.idemOrder) > 0 {
-		oldest := ws.idemOrder[0]
-		ent, ok := ws.idem[oldest]
-		if ok && now.Before(ent.expire) && len(ws.idemOrder) <= webhookIdempotencyMax {
-			break
+	kept := ws.idemOrder[:0]
+	over := len(ws.idem) > webhookIdempotencyMax
+	for _, key := range ws.idemOrder {
+		ent, ok := ws.idem[key]
+		if !ok {
+			continue
 		}
-		ws.idemOrder = ws.idemOrder[1:]
-		if !ok || !now.Before(ent.expire) || len(ws.idem) > webhookIdempotencyMax {
-			delete(ws.idem, oldest)
+		st := webhookNormalizeState(ent.state)
+		if webhookStateInProgress(st) || st == webhookPendingState {
+			kept = append(kept, key)
+			continue
 		}
+		expired := !ent.expire.IsZero() && !now.Before(ent.expire)
+		if expired || (over && webhookStateTerminal(st) && len(ws.idem) > webhookIdempotencyMax) {
+			delete(ws.idem, key)
+			over = len(ws.idem) > webhookIdempotencyMax
+			continue
+		}
+		kept = append(kept, key)
 	}
+	ws.idemOrder = kept
 }
 
 func (ws *WebhookServer) resolveEngine(project string) (*Engine, string, error) {
@@ -1003,13 +1199,16 @@ func (ws *WebhookServer) admitPrompt(job webhookPromptJob) (status string, err e
 		ws.removePersistedJob(path)
 		return "", errWebhookQueueFull
 	}
+	// State must be queued before the job is visible to the drainer, or an
+	// instantly-finishing job can reach running/done and then be overwritten
+	// by a late queued write (which never expires).
+	ws.setIDState(job.caller, job.id, "queued")
 	q.items = append(q.items, job)
 	start := !q.running
 	if start {
 		q.running = true
 	}
 	q.mu.Unlock()
-	ws.setIDState(job.caller, job.id, "queued")
 	if start {
 		go ws.drainPromptQueue(qKey)
 	}
@@ -1169,14 +1368,21 @@ func (ws *WebhookServer) runLockedPrompt(job webhookPromptJob, session *Session,
 	event := job.event
 
 	ws.setIDState(job.caller, job.id, "running")
-	finish := func(ok bool) {
-		if ok {
+	finish := func(result interactiveTurnResult) {
+		switch result {
+		case turnResultOK:
 			ws.setIDState(job.caller, job.id, "done")
 			ws.removePersistedJob(job.persistPath)
-			return
+		case turnResultRetryable:
+			ws.setIDState(job.caller, job.id, "queued")
+			slog.Info("webhook: prompt deferred for retry", "event", event, "session_key", sessionKey, "id", job.id)
+		case turnResultCancelled:
+			ws.setIDState(job.caller, job.id, "cancelled")
+			ws.failPersistedJob(job.persistPath, result.reason())
+		default:
+			ws.setIDState(job.caller, job.id, "failed")
+			ws.failPersistedJob(job.persistPath, result.reason())
 		}
-		ws.setIDState(job.caller, job.id, "failed")
-		ws.failPersistedJob(job.persistPath)
 	}
 
 	platformName := platformNameFromSessionKey(sessionKey)
@@ -1184,7 +1390,7 @@ func (ws *WebhookServer) runLockedPrompt(job webhookPromptJob, session *Session,
 	if targetPlatform == nil {
 		session.Unlock(lockGen)
 		slog.Error("webhook: platform not found", "event", event, "platform", platformName)
-		finish(false)
+		finish(turnResultFailed)
 		return
 	}
 
@@ -1192,7 +1398,7 @@ func (ws *WebhookServer) runLockedPrompt(job webhookPromptJob, session *Session,
 	if !ok {
 		session.Unlock(lockGen)
 		slog.Error("webhook: platform does not support proactive messaging", "event", event, "platform", platformName)
-		finish(false)
+		finish(turnResultFailed)
 		return
 	}
 
@@ -1200,7 +1406,7 @@ func (ws *WebhookServer) runLockedPrompt(job webhookPromptJob, session *Session,
 	if err != nil {
 		session.Unlock(lockGen)
 		slog.Error("webhook: reconstruct reply context failed", "event", event, "error", err)
-		finish(false)
+		finish(turnResultFailed)
 		return
 	}
 
@@ -1233,9 +1439,9 @@ func (ws *WebhookServer) runLockedPrompt(job webhookPromptJob, session *Session,
 	if workspaceDir == "" {
 		workspaceDir = engine.sendWorkDirForSession(baseSessionKey)
 	}
-	engine.processInteractiveMessageWith(targetPlatform, msg, session, agent, sessions, interactiveKey, workspaceDir, baseSessionKey, laneKey, lockGen)
-	slog.Info("webhook: prompt executed", "event", event, "session_key", laneKey)
-	finish(true)
+	result := engine.processInteractiveMessageWithResult(targetPlatform, msg, session, agent, sessions, interactiveKey, workspaceDir, baseSessionKey, laneKey, lockGen)
+	slog.Info("webhook: prompt executed", "event", event, "session_key", laneKey, "result", result.String())
+	finish(result)
 }
 
 func (ws *WebhookServer) executeShell(engine *Engine, req WebhookRequest, event string) {
@@ -1306,10 +1512,20 @@ func (ws *WebhookServer) executeShell(engine *Engine, req WebhookRequest, event 
 }
 
 func (ws *WebhookServer) persistJob(job webhookPromptJob) (string, error) {
+	if hold := ws.persistHold; hold != nil {
+		if entered := ws.persistEntered; entered != nil {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+		}
+		<-hold
+	}
 	if ws.queueDir == "" {
 		return "", nil
 	}
-	if err := os.MkdirAll(ws.queueDir, 0o700); err != nil {
+	if err := webhookMkdirOwnerOnly(ws.queueDir); err != nil {
 		return "", fmt.Errorf("webhook: create queue dir: %w", err)
 	}
 	seq := ws.persistSeq.Add(1)
@@ -1330,7 +1546,7 @@ func (ws *WebhookServer) persistJob(job webhookPromptJob) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("webhook: marshal job: %w", err)
 	}
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, webhookOwnerFilePerm)
 	if err != nil {
 		return "", fmt.Errorf("webhook: write job: %w", err)
 	}
@@ -1368,18 +1584,48 @@ func (ws *WebhookServer) removePersistedJob(path string) {
 	}
 }
 
-func (ws *WebhookServer) failPersistedJob(path string) {
+func (ws *WebhookServer) failPersistedJob(path, reason string) {
+	ws.relocatePersistedJob(path, webhookFailedDirName, reason)
+}
+
+func (ws *WebhookServer) quarantinePersistedJob(path, reason string) {
+	ws.relocatePersistedJob(path, webhookQuarantineDirName, reason)
+}
+
+func (ws *WebhookServer) relocatePersistedJob(path, subdir, reason string) {
 	if path == "" || ws.queueDir == "" {
 		return
 	}
-	failedDir := filepath.Join(ws.queueDir, webhookFailedDirName)
-	if err := os.MkdirAll(failedDir, 0o700); err != nil {
-		slog.Warn("webhook: create failed dir", "error", err)
+	destDir := filepath.Join(ws.queueDir, subdir)
+	if err := webhookMkdirOwnerOnly(destDir); err != nil {
+		slog.Warn("webhook: create job dir", "dir", destDir, "error", err)
 		return
 	}
-	dest := filepath.Join(failedDir, filepath.Base(path))
+	if reason != "" {
+		ws.patchPersistedReason(path, reason)
+	}
+	dest := filepath.Join(destDir, filepath.Base(path))
 	if err := os.Rename(path, dest); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("webhook: move failed job", "path", path, "error", err)
+		slog.Warn("webhook: move job", "path", path, "dest", dest, "error", err)
+	}
+}
+
+func (ws *WebhookServer) patchPersistedReason(path, reason string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var job webhookPersistedJob
+	if err := json.Unmarshal(data, &job); err != nil {
+		return
+	}
+	job.Reason = reason
+	out, err := json.Marshal(job)
+	if err != nil {
+		return
+	}
+	if err := os.WriteFile(path, out, webhookOwnerFilePerm); err != nil {
+		slog.Warn("webhook: write job reason", "path", path, "error", err)
 	}
 }
 
@@ -1387,6 +1633,9 @@ func (ws *WebhookServer) reloadPersistedJobs() {
 	if ws.queueDir == "" {
 		return
 	}
+	ws.restoreTerminalIdempotency(filepath.Join(ws.queueDir, webhookFailedDirName), "failed")
+	ws.restoreTerminalIdempotency(filepath.Join(ws.queueDir, webhookQuarantineDirName), "quarantined")
+
 	entries, err := os.ReadDir(ws.queueDir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -1430,9 +1679,25 @@ func (ws *WebhookServer) reloadPersistedJobs() {
 		return jobs[i].name < jobs[j].name
 	})
 
-	started := make(map[string]bool)
+	type queuedJob struct {
+		job  webhookPromptJob
+		qKey string
+	}
+	var admitted []queuedJob
 	for _, item := range jobs {
 		pj := item.job
+		path := filepath.Join(ws.queueDir, item.name)
+		if strings.EqualFold(pj.Reason, "cancelled") {
+			ws.setIDState(pj.Caller, pj.ID, "cancelled")
+			ws.failPersistedJob(path, "cancelled")
+			continue
+		}
+		if ok, reason := ws.authorizeRecoveredJob(pj); !ok {
+			ws.setIDState(pj.Caller, pj.ID, "quarantined")
+			ws.quarantinePersistedJob(path, reason)
+			ws.audit(pj.Caller, "", pj.Event, pj.Project, pj.SessionKey, pj.ID, "quarantined reason="+reason)
+			continue
+		}
 		ws.mu.RLock()
 		engine := ws.engines[pj.Project]
 		ws.mu.RUnlock()
@@ -1450,27 +1715,214 @@ func (ws *WebhookServer) reloadPersistedJobs() {
 			id:          pj.ID,
 			caller:      pj.Caller,
 			project:     pj.Project,
-			persistPath: filepath.Join(ws.queueDir, item.name),
+			persistPath: path,
 		}
 		if job.id != "" {
 			ws.setIDState(job.caller, job.id, "queued")
 		}
 		_, _, _, laneKey := ws.promptSession(engine, job.sessionKey)
-		qKey := webhookQueueKey(job.project, laneKey)
-		q := ws.queueFor(qKey)
+		admitted = append(admitted, queuedJob{job: job, qKey: webhookQueueKey(job.project, laneKey)})
+	}
+
+	startKeys := make([]string, 0)
+	started := make(map[string]bool)
+	for _, item := range admitted {
+		q := ws.queueFor(item.qKey)
 		q.mu.Lock()
-		q.items = append(q.items, job)
-		start := !q.running
-		if start {
+		q.items = append(q.items, item.job)
+		if !q.running {
 			q.running = true
+			if !started[item.qKey] {
+				started[item.qKey] = true
+				startKeys = append(startKeys, item.qKey)
+			}
 		}
 		q.mu.Unlock()
-		if start && !started[qKey] {
-			started[qKey] = true
-			go ws.drainPromptQueue(qKey)
-		}
+	}
+	for _, qKey := range startKeys {
+		go ws.drainPromptQueue(qKey)
 	}
 	if len(jobs) > 0 {
-		slog.Info("webhook: reloaded persisted jobs", "count", len(jobs), "dir", ws.queueDir)
+		slog.Info("webhook: reloaded persisted jobs", "count", len(admitted), "dir", ws.queueDir)
+	}
+}
+
+func (ws *WebhookServer) restoreTerminalIdempotency(dir, state string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type loaded struct {
+		mod  time.Time
+		job  webhookPersistedJob
+		name string
+	}
+	var jobs []loaded
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(dir, ent.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var job webhookPersistedJob
+		if err := json.Unmarshal(data, &job); err != nil || job.ID == "" {
+			continue
+		}
+		info, err := ent.Info()
+		mod := time.Now()
+		if err == nil {
+			mod = info.ModTime()
+		}
+		jobs = append(jobs, loaded{mod: mod, job: job, name: ent.Name()})
+	}
+	sort.Slice(jobs, func(i, j int) bool {
+		if !jobs[i].mod.Equal(jobs[j].mod) {
+			return jobs[i].mod.Before(jobs[j].mod)
+		}
+		return jobs[i].name < jobs[j].name
+	})
+	ttl := ws.effectiveIdempotencyTTL()
+	now := time.Now()
+	ws.idemMu.Lock()
+	defer ws.idemMu.Unlock()
+	for _, item := range jobs {
+		key := webhookIDKey(item.job.Caller, item.job.ID)
+		expire := item.mod.Add(ttl)
+		if !expire.After(now) {
+			continue
+		}
+		restored := state
+		if strings.EqualFold(item.job.Reason, "cancelled") {
+			restored = "cancelled"
+		}
+		ws.rememberIDLocked(key, restored, expire)
+	}
+	ws.evictIdemLocked(now)
+}
+
+func (ws *WebhookServer) callerByName(name string) *WebhookCaller {
+	for i := range ws.callers {
+		if ws.callers[i].Name == name {
+			return &ws.callers[i]
+		}
+	}
+	return nil
+}
+
+func (ws *WebhookServer) authorizeRecoveredJob(job webhookPersistedJob) (bool, string) {
+	caller := ws.callerByName(job.Caller)
+	if caller == nil {
+		return false, "caller not found"
+	}
+	if job.Caller == "default" && !ws.legacyToken {
+		return false, "legacy token disabled"
+	}
+	if !callerAllowsProject(caller, job.Project) {
+		return false, "project not allowed"
+	}
+	if !callerAllowsSessionKey(caller, job.SessionKey) {
+		return false, "session_key not allowed"
+	}
+	return true, ""
+}
+
+func webhookMkdirOwnerOnly(path string) error {
+	if err := os.MkdirAll(path, webhookOwnerDirPerm); err != nil {
+		return err
+	}
+	if err := os.Chmod(path, webhookOwnerDirPerm); err != nil {
+		slog.Warn("webhook: chmod dir", "path", path, "error", err)
+	}
+	return nil
+}
+
+func (ws *WebhookServer) prepareQueueDir() {
+	if ws.queueDir == "" {
+		return
+	}
+	if err := webhookMkdirOwnerOnly(ws.queueDir); err != nil {
+		slog.Warn("webhook: create queue dir", "dir", ws.queueDir, "error", err)
+		return
+	}
+	_ = webhookMkdirOwnerOnly(filepath.Join(ws.queueDir, webhookFailedDirName))
+	_ = webhookMkdirOwnerOnly(filepath.Join(ws.queueDir, webhookQuarantineDirName))
+	ws.removeOrphanTmp()
+	ws.pruneTerminalJobs()
+}
+
+func (ws *WebhookServer) removeOrphanTmp() {
+	if ws.queueDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(ws.queueDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".tmp") {
+			continue
+		}
+		path := filepath.Join(ws.queueDir, ent.Name())
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("webhook: remove orphan tmp", "path", path, "error", err)
+		}
+	}
+}
+
+func (ws *WebhookServer) effectiveFailedRetention() time.Duration {
+	if ws.failedRetention <= 0 {
+		return defaultWebhookFailedRetention
+	}
+	return ws.failedRetention
+}
+
+func (ws *WebhookServer) pruneTerminalJobs() {
+	if ws.queueDir == "" {
+		return
+	}
+	cutoff := time.Now().Add(-ws.effectiveFailedRetention())
+	ws.pruneDirOlderThan(filepath.Join(ws.queueDir, webhookFailedDirName), cutoff)
+	ws.pruneDirOlderThan(filepath.Join(ws.queueDir, webhookQuarantineDirName), cutoff)
+}
+
+func (ws *WebhookServer) pruneDirOlderThan(dir string, cutoff time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().After(cutoff) {
+			continue
+		}
+		path := filepath.Join(dir, ent.Name())
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("webhook: prune job", "path", path, "error", err)
+		}
+	}
+}
+
+func (ws *WebhookServer) retentionLoop() {
+	if ws.queueDir == "" {
+		return
+	}
+	ticker := time.NewTicker(webhookRetentionInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ws.stopCh:
+			return
+		case <-ticker.C:
+			ws.pruneTerminalJobs()
+		}
 	}
 }
