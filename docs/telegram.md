@@ -126,6 +126,11 @@ token = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz-123456"
 # group_chat_history_share = true
 # group_history_max_entries = 50   # per group/topic, 1–1000
 # group_history_max_chars = 8000   # per turn, newest entries kept first
+# group_history_log_dir = ""       # optional JSONL log of observed group messages (empty = off).
+#                                  # Process-wide; first non-empty directory wins. Requires group_chat_history_share.
+#                                  # One file per UTC day: <dir>/<chat_id>/YYYY-MM-DD.jsonl
+#                                  # Lines: op=msg|edit|delete, at-least-once (dedupe by chat_id + msg_id).
+# group_history_log_chats = []     # chat IDs as strings; empty = every group this process records
 
 # Optional proxy for Telegram Bot API access.
 # Supports URLs like:

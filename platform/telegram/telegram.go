@@ -277,6 +277,15 @@ func New(opts map[string]any) (core.Platform, error) {
 		}
 		groupHistory = sharedGroupHistoryStore(maxEntries)
 		groupHistoryMaxChars = maxChars
+		logDir, err := parseStringOption(opts, "group_history_log_dir")
+		if err != nil {
+			return nil, err
+		}
+		logChats, err := parseStringListOption(opts, "group_history_log_chats")
+		if err != nil {
+			return nil, err
+		}
+		configureSharedGroupHistoryLog(logDir, logChats)
 	}
 	historyActor, _, _ := strings.Cut(token, ":")
 

@@ -1,10 +1,16 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -439,5 +445,167 @@ func TestGroupHistoryOutboundIgnoresPrivateChats(t *testing.T) {
 	}
 	if len(home.groupHistory.scopes) != 0 {
 		t.Fatal("private-chat sends must not be recorded")
+	}
+}
+
+func readGroupHistoryJSONL(t *testing.T, dir string, chatID int64) []groupHistoryLogLine {
+	t.Helper()
+	path := filepath.Join(dir, strconv.FormatInt(chatID, 10), time.Now().UTC().Format("2006-01-02")+".jsonl")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	var out []groupHistoryLogLine
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec groupHistoryLogLine
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("parse %q: %v", line, err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func TestGroupHistoryJSONLDisabledByDefault(t *testing.T) {
+	p, _ := newHistoryPlatform(t, nil)
+	if p.groupHistory == nil || p.groupHistory.logDir != "" {
+		t.Fatal("JSONL log must be disabled unless group_history_log_dir is set")
+	}
+	dir := t.TempDir()
+	p.handleMessage(context.Background(), groupMsg(alice, "chatter"))
+	if entries, err := os.ReadDir(dir); err != nil {
+		t.Fatal(err)
+	} else if len(entries) != 0 {
+		t.Fatalf("no log dir configured, but %v was written", entries)
+	}
+}
+
+func TestGroupHistoryJSONLDedupAcrossPlatforms(t *testing.T) {
+	dir := t.TempDir()
+	home, _ := newHistoryPlatform(t, map[string]any{"group_history_log_dir": dir})
+	search, _ := newHistoryBot(t, nil, 43, "searchbot")
+	if search.groupHistory != home.groupHistory {
+		t.Fatal("expected shared store")
+	}
+	ctx := context.Background()
+	m := groupMsg(alice, "hello both")
+	home.handleMessage(ctx, m)
+	search.handleMessage(ctx, m)
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	if len(lines) != 1 {
+		t.Fatalf("dedup across bots should write one jsonl line, got %d %#v", len(lines), lines)
+	}
+	if lines[0].Op != "msg" || lines[0].MsgID != m.ID || lines[0].ChatID != strconv.FormatInt(testGroupID, 10) {
+		t.Fatalf("line = %#v", lines[0])
+	}
+	if lines[0].SenderID != strconv.FormatInt(alice.ID, 10) || lines[0].Text == "" {
+		t.Fatalf("expected sender_id and text, got %#v", lines[0])
+	}
+	if _, err := time.Parse(time.RFC3339, lines[0].TS); err != nil {
+		t.Fatalf("ts not RFC3339: %q", lines[0].TS)
+	}
+}
+
+func TestGroupHistoryJSONLEditAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	home, homeGot := newHistoryPlatform(t, map[string]any{"group_history_log_dir": dir})
+	home.httpClient = &http.Client{Transport: &richStub{}}
+	ctx := context.Background()
+	home.handleMessage(ctx, groupMsg(alice, "@mybot go"))
+	h, err := home.SendPreviewStart(ctx, (*homeGot)[0].ReplyCtx, "stale preview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := home.UpdateMessage(ctx, h, "final answer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := home.DeletePreviewMessage(ctx, h); err != nil {
+		t.Fatal(err)
+	}
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	ops := make([]string, 0, len(lines))
+	for _, l := range lines {
+		ops = append(ops, l.Op)
+	}
+	joined := strings.Join(ops, ",")
+	if !strings.Contains(joined, "msg") || !strings.Contains(joined, "edit") || !strings.Contains(joined, "delete") {
+		t.Fatalf("expected msg/edit/delete lines, got %v", lines)
+	}
+	var sawEdit, sawDelete bool
+	for _, l := range lines {
+		if l.Op == "edit" && strings.Contains(l.Text, "final answer") {
+			sawEdit = true
+		}
+		if l.Op == "delete" && l.MsgID > 0 && l.Text == "" {
+			sawDelete = true
+		}
+	}
+	if !sawEdit || !sawDelete {
+		t.Fatalf("edit/delete payload mismatch: %#v", lines)
+	}
+}
+
+func TestGroupHistoryJSONLChatFilter(t *testing.T) {
+	dir := t.TempDir()
+	p, _ := newHistoryPlatform(t, map[string]any{
+		"group_history_log_dir":   dir,
+		"group_history_log_chats": []string{strconv.FormatInt(testGroupID, 10)},
+	})
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "keep me"))
+	other := groupMsg(alice, "skip me")
+	other.Chat.ID = -9999
+	p.handleMessage(ctx, other)
+	if lines := readGroupHistoryJSONL(t, dir, testGroupID); len(lines) != 1 || !strings.Contains(lines[0].Text, "keep me") {
+		t.Fatalf("allowed chat: %#v", lines)
+	}
+	if lines := readGroupHistoryJSONL(t, dir, -9999); len(lines) != 0 {
+		t.Fatalf("filtered chat should not be logged: %#v", lines)
+	}
+}
+
+func TestGroupHistoryJSONLWriteErrorDoesNotBlock(t *testing.T) {
+	notDir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notDir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	p, got := newHistoryPlatform(t, map[string]any{"group_history_log_dir": notDir})
+	ctx := context.Background()
+	p.handleMessage(ctx, groupMsg(alice, "background"))
+	p.handleMessage(ctx, groupMsg(bob, "@mybot hi"))
+	if len(*got) != 1 {
+		t.Fatalf("message handling must continue after log write error, dispatched=%d", len(*got))
+	}
+}
+
+func TestGroupHistoryJSONLDirMismatchWarns(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	home, _ := newHistoryPlatform(t, map[string]any{"group_history_log_dir": dir1})
+	_, _ = newHistoryBot(t, map[string]any{"group_history_log_dir": dir2}, 43, "searchbot")
+	home.handleMessage(context.Background(), groupMsg(alice, "only once"))
+	if !strings.Contains(logs.String(), "group_history_log_dir") {
+		t.Fatalf("expected WARN about disagreeing dirs, logs=%s", logs.String())
+	}
+	if lines := readGroupHistoryJSONL(t, dir1, testGroupID); len(lines) != 1 {
+		t.Fatalf("first dir should receive the log, got %#v", lines)
+	}
+	if lines := readGroupHistoryJSONL(t, dir2, testGroupID); len(lines) != 0 {
+		t.Fatalf("second dir must be ignored, got %#v", lines)
 	}
 }

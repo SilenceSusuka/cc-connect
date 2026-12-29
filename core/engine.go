@@ -5557,6 +5557,48 @@ func (e *Engine) processInteractiveMessage(p Platform, msg *Message, session *Se
 	e.processInteractiveMessageWith(p, msg, session, e.agent, e.sessions, e.interactiveKeyForMessage(msg), "", msg.SessionKey, laneKey, lockGen)
 }
 
+// interactiveTurnResult is the outcome of one processInteractiveMessageWith
+// invocation. Existing callers ignore it; webhook uses it to persist job state.
+type interactiveTurnResult int
+
+const (
+	turnResultOK interactiveTurnResult = iota
+	turnResultFailed
+	turnResultCancelled
+	turnResultRetryable
+	turnResultDeliveryFailed
+)
+
+func (r interactiveTurnResult) String() string {
+	switch r {
+	case turnResultFailed:
+		return "failed"
+	case turnResultCancelled:
+		return "cancelled"
+	case turnResultRetryable:
+		return "retryable"
+	case turnResultDeliveryFailed:
+		return "delivery_failed"
+	default:
+		return "ok"
+	}
+}
+
+func (r interactiveTurnResult) reason() string {
+	switch r {
+	case turnResultFailed:
+		return "execution failed"
+	case turnResultCancelled:
+		return "cancelled"
+	case turnResultRetryable:
+		return "engine shutdown"
+	case turnResultDeliveryFailed:
+		return "delivery failed"
+	default:
+		return ""
+	}
+}
+
 // processInteractiveMessageWith is the core interactive processing loop.
 // It accepts an explicit agent, interactiveKey (for the interactiveStates map),
 // and workspaceDir so that multi-workspace mode can route to per-workspace agents.
@@ -5564,6 +5606,11 @@ func (e *Engine) processInteractiveMessage(p Platform, msg *Message, session *Se
 // lockGen is the generation returned by the TryLock that acquired this turn's
 // busy lock; it must be passed to every session.Unlock of this turn (custom 2026-09-12).
 func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session *Session, agent Agent, sessions *SessionManager, interactiveKey string, workspaceDir string, ccSessionKey string, sessionOwnerKey string, lockGen uint64) {
+	_ = e.processInteractiveMessageWithResult(p, msg, session, agent, sessions, interactiveKey, workspaceDir, ccSessionKey, sessionOwnerKey, lockGen)
+}
+
+func (e *Engine) processInteractiveMessageWithResult(p Platform, msg *Message, session *Session, agent Agent, sessions *SessionManager, interactiveKey string, workspaceDir string, ccSessionKey string, sessionOwnerKey string, lockGen uint64) (result interactiveTurnResult) {
+	result = turnResultOK
 	if msg.committedVoiceReceipt != nil {
 		defer e.admissions.abandonVoice(msg.committedVoiceReceipt)
 	}
@@ -5584,7 +5631,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		}
 		session.Unlock(lockGen)
-		return
+		return turnResultRetryable
 	}
 	defer e.endTurn()
 	defer func() {
@@ -5594,7 +5641,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}()
 
 	if e.ctx.Err() != nil {
-		return
+		return turnResultRetryable
 	}
 
 	turnStart := time.Now()
@@ -5610,7 +5657,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	if state == nil {
 		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageDiscardedBySessionReset))
-		return // /new or /cancel retired this turn before its process could start.
+		return turnResultCancelled // /new or /cancel retired this turn before its process could start.
 	}
 
 	// Stamp the /bg lane context. Side runs (#cron:/#timer:) are not lanes even
@@ -5646,7 +5693,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		session.Unlock(lockGen)
 		unlocked = true
 		e.offerResumeChoice(p, msg, state, session)
-		return
+		return turnResultFailed
 	}
 	// Persist only accepted messages. A turn retired during startup must not
 	// leave an unanswered user entry in the old transcript. Save asynchronously
@@ -5698,10 +5745,13 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			e.finishBackgroundError(state, sessions, session, message)
 		} else {
 			sessions.SetLaneStatus(state.laneKeySnapshot(), LaneStatusFailed, "")
-			e.reply(p, msg.ReplyCtx, message)
+			if err := e.replyWithError(p, msg.ReplyCtx, message); err != nil {
+				e.notifyDroppedQueuedMessages(state, fmt.Errorf("failed to start agent session"))
+				return turnResultDeliveryFailed
+			}
 		}
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("failed to start agent session"))
-		return
+		return turnResultFailed
 	}
 	e.cancelAgentSessionIdleClose(state)
 	e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskRunning)
@@ -5806,6 +5856,11 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}()
 
 	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, lockGen)
+	if e.ctx.Err() != nil {
+		result = turnResultRetryable
+	} else if state.userStopped() {
+		result = turnResultCancelled
+	}
 	e.settleLaneAfterTurn(state, sessions)
 	if elapsed := time.Since(sendStart); elapsed >= slowAgentSend {
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
@@ -5852,6 +5907,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}) {
 		unlocked = true
 	}
+	return result
 }
 
 // getOrCreateWorkspaceAgent returns (or creates) a per-workspace agent and session manager.
@@ -15810,15 +15866,15 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				return
 			}
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+			if n := e.stopRelayTurns(platform, chatID); n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
 				return
 			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return

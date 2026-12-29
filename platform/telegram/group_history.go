@@ -1,7 +1,12 @@
 package telegram
 
 import (
+	"encoding/json"
 	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,15 +40,21 @@ const (
 	defaultGroupHistoryMaxEntries = 50
 	defaultGroupHistoryMaxChars   = 8000
 	groupHistoryEntryMaxRunes     = 1000
+	groupHistoryLogMaxRunes       = 8000
 	maxGroupHistoryEntriesLimit   = 1000
 	maxGroupHistoryCharsLimit     = 200000
+	groupHistoryLogDirPerm        = os.FileMode(0o700)
+	groupHistoryLogFilePerm       = os.FileMode(0o600)
 )
 
 type groupHistoryEntry struct {
 	id         uint64
-	msgID      int                 // Telegram message ID in this chat, 0 when unknown
+	msgID      int // Telegram message ID in this chat, 0 when unknown
+	chatID     int64
+	threadID   int
 	origins    map[string]struct{} // viewers that already have this entry in their conversation
 	senderName string
+	senderID   int64
 	senderBot  bool
 	sentAt     time.Time
 	text       string
@@ -60,6 +71,21 @@ type groupHistoryStore struct {
 	maxEntries int
 	nextID     uint64
 	scopes     map[string]*groupHistoryScope
+	logDir     string
+	logChats   map[string]struct{} // nil/empty = all groups
+	logMu      sync.Mutex          // serializes JSONL writes
+}
+
+type groupHistoryLogLine struct {
+	TS         string `json:"ts"`
+	Op         string `json:"op"`
+	ChatID     string `json:"chat_id"`
+	ThreadID   int    `json:"thread_id"`
+	MsgID      int    `json:"msg_id"`
+	SenderName string `json:"sender_name,omitempty"`
+	SenderID   string `json:"sender_id,omitempty"`
+	IsBot      bool   `json:"is_bot,omitempty"`
+	Text       string `json:"text,omitempty"`
 }
 
 func newGroupHistoryStore(maxEntries int) *groupHistoryStore {
@@ -89,6 +115,50 @@ func sharedGroupHistoryStore(maxEntries int) *groupHistoryStore {
 	}
 	sharedGroupHistory.mu.Unlock()
 	return sharedGroupHistory
+}
+
+func chatIDSet(chats []string) map[string]struct{} {
+	if len(chats) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(chats))
+	for _, c := range chats {
+		c = strings.TrimSpace(c)
+		if c != "" {
+			out[c] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// configureSharedGroupHistoryLog attaches an append-only JSONL writer to the
+// process-wide store. The first non-empty directory wins; later disagreements
+// are logged and ignored. No-op when dir is empty.
+func configureSharedGroupHistoryLog(dir string, chats []string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	sharedGroupHistoryMu.Lock()
+	defer sharedGroupHistoryMu.Unlock()
+	if sharedGroupHistory == nil {
+		sharedGroupHistory = newGroupHistoryStore(defaultGroupHistoryMaxEntries)
+	}
+	s := sharedGroupHistory
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.logDir == "" {
+		s.logDir = dir
+		s.logChats = chatIDSet(chats)
+		return
+	}
+	if s.logDir != dir {
+		slog.Warn("telegram: group_history_log_dir differs across platforms; using the first directory",
+			"dir", s.logDir, "ignored", dir)
+	}
 }
 
 func (s *groupHistoryStore) scope(key string) *groupHistoryScope {
@@ -121,20 +191,25 @@ func (s *groupHistoryStore) remember(scopeKey string, e groupHistoryEntry, origi
 	if s == nil || scopeKey == "" || strings.TrimSpace(e.text) == "" {
 		return
 	}
+	logText := truncateRunes(e.text, groupHistoryLogMaxRunes)
+	e.text = truncateGroupHistoryText(e.text)
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	sc := s.scope(scopeKey)
 	e.origins = map[string]struct{}{}
+	op := "msg"
 	if i := sc.find(e.msgID); i >= 0 {
 		old := sc.entries[i]
 		if origin != "" {
 			old.origins[origin] = struct{}{}
 		}
 		if !replace || old.text == e.text {
+			s.mu.Unlock()
 			return
 		}
 		e.origins, e.sentAt = old.origins, old.sentAt
 		sc.entries = append(sc.entries[:i], sc.entries[i+1:]...)
+		op = "edit"
 	}
 	if origin != "" {
 		e.origins[origin] = struct{}{}
@@ -145,6 +220,9 @@ func (s *groupHistoryStore) remember(scopeKey string, e groupHistoryEntry, origi
 	if over := len(sc.entries) - s.maxEntries; over > 0 {
 		sc.entries = append(sc.entries[:0:0], sc.entries[over:]...)
 	}
+	logDir, logChats := s.logDir, s.logChats
+	s.mu.Unlock()
+	s.writeHistoryLog(logDir, logChats, op, e, logText)
 }
 
 func (s *groupHistoryStore) forget(scopeKey string, msgID int) {
@@ -152,13 +230,79 @@ func (s *groupHistoryStore) forget(scopeKey string, msgID int) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	sc := s.scopes[scopeKey]
 	if sc == nil {
+		s.mu.Unlock()
 		return
 	}
+	var removed *groupHistoryEntry
 	if i := sc.find(msgID); i >= 0 {
+		e := sc.entries[i]
+		removed = &e
 		sc.entries = append(sc.entries[:i], sc.entries[i+1:]...)
+	}
+	logDir, logChats := s.logDir, s.logChats
+	s.mu.Unlock()
+	if removed != nil {
+		s.writeHistoryLog(logDir, logChats, "delete", *removed, "")
+	}
+}
+
+func (s *groupHistoryStore) writeHistoryLog(dir string, chats map[string]struct{}, op string, e groupHistoryEntry, text string) {
+	if s == nil || dir == "" {
+		return
+	}
+	chatID := strconv.FormatInt(e.chatID, 10)
+	if len(chats) > 0 {
+		if _, ok := chats[chatID]; !ok {
+			return
+		}
+	}
+	rec := groupHistoryLogLine{
+		TS:       time.Now().UTC().Format(time.RFC3339),
+		Op:       op,
+		ChatID:   chatID,
+		ThreadID: e.threadID,
+		MsgID:    e.msgID,
+	}
+	if op != "delete" {
+		rec.SenderName = e.senderName
+		if e.senderID != 0 {
+			rec.SenderID = strconv.FormatInt(e.senderID, 10)
+		}
+		rec.IsBot = e.senderBot
+		rec.Text = text
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		slog.Warn("telegram: marshal group history log", "error", err)
+		return
+	}
+	line = append(line, '\n')
+	day := time.Now().UTC().Format("2006-01-02")
+	chatDir := filepath.Join(dir, chatID)
+	path := filepath.Join(chatDir, day+".jsonl")
+
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	if err := os.MkdirAll(chatDir, groupHistoryLogDirPerm); err != nil {
+		slog.Warn("telegram: create group history log dir", "dir", chatDir, "error", err)
+		return
+	}
+	if err := os.Chmod(dir, groupHistoryLogDirPerm); err != nil {
+		slog.Debug("telegram: chmod group history log dir", "dir", dir, "error", err)
+	}
+	if err := os.Chmod(chatDir, groupHistoryLogDirPerm); err != nil {
+		slog.Debug("telegram: chmod group history log chat dir", "dir", chatDir, "error", err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, groupHistoryLogFilePerm)
+	if err != nil {
+		slog.Warn("telegram: open group history log", "path", path, "error", err)
+		return
+	}
+	defer f.Close()
+	if _, err := f.Write(line); err != nil {
+		slog.Warn("telegram: write group history log", "path", path, "error", err)
 	}
 }
 
@@ -300,7 +444,7 @@ func groupHistoryText(msg *models.Message) string {
 		prefix := "(reply to " + telegramSenderName(r.From) + ") "
 		body = prefix + body
 	}
-	return truncateGroupHistoryText(tag + " " + body)
+	return strings.TrimSpace(tag + " " + body)
 }
 
 func telegramSenderName(u *models.User) string {
@@ -342,12 +486,14 @@ func isNewCommand(msg *models.Message, botName string) bool {
 }
 
 func truncateGroupHistoryText(text string) string {
-	text = strings.TrimSpace(text)
-	if utf8.RuneCountInString(text) > groupHistoryEntryMaxRunes {
-		runes := []rune(text)
-		text = string(runes[:groupHistoryEntryMaxRunes]) + "…"
+	return truncateRunes(strings.TrimSpace(text), groupHistoryEntryMaxRunes)
+}
+
+func truncateRunes(text string, limit int) string {
+	if limit <= 0 || utf8.RuneCountInString(text) <= limit {
+		return text
 	}
-	return text
+	return string([]rune(text)[:limit]) + "…"
 }
 
 func groupHistoryScopeKey(chatID int64, threadID int) string {
@@ -378,9 +524,16 @@ func (p *Platform) recordGroupHistory(msg *models.Message, scopeKey, origin stri
 	if msg.Date > 0 {
 		sentAt = time.Unix(int64(msg.Date), 0)
 	}
+	threadID := 0
+	if msg.Chat.IsForum {
+		threadID = msg.MessageThreadID
+	}
 	p.groupHistory.remember(scopeKey, groupHistoryEntry{
 		msgID:      msg.ID,
+		chatID:     msg.Chat.ID,
+		threadID:   threadID,
 		senderName: telegramSenderName(msg.From),
+		senderID:   msg.From.ID,
 		senderBot:  msg.From.IsBot,
 		sentAt:     sentAt,
 		text:       text,
@@ -393,7 +546,7 @@ func (p *Platform) recordOutboundGroupHistory(chatID int64, threadID int, sessio
 	if p.groupHistory == nil || chatID >= 0 {
 		return
 	}
-	text := truncateGroupHistoryText(content)
+	text := strings.TrimSpace(content)
 	if text == "" {
 		return
 	}
@@ -402,9 +555,16 @@ func (p *Platform) recordOutboundGroupHistory(chatID int64, threadID int, sessio
 	if self != nil {
 		name = telegramSenderName(self)
 	}
+	var senderID int64
+	if self != nil {
+		senderID = self.ID
+	}
 	p.groupHistory.remember(groupHistoryScopeKey(chatID, threadID), groupHistoryEntry{
 		msgID:      msgID,
+		chatID:     chatID,
+		threadID:   threadID,
 		senderName: name,
+		senderID:   senderID,
 		senderBot:  true,
 		sentAt:     time.Now(),
 		text:       text,
@@ -416,6 +576,57 @@ func sentMessageID(m *models.Message) int {
 		return 0
 	}
 	return m.ID
+}
+
+func parseStringOption(opts map[string]any, key string) (string, error) {
+	raw, ok := opts[key]
+	if !ok || raw == nil {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("telegram: %s must be a string", key)
+	}
+	return strings.TrimSpace(s), nil
+}
+
+func parseStringListOption(opts map[string]any, key string) ([]string, error) {
+	raw, ok := opts[key]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	appendTrimmed := func(out []string, s string) []string {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+		return out
+	}
+	switch v := raw.(type) {
+	case []string:
+		var out []string
+		for _, s := range v {
+			out = appendTrimmed(out, s)
+		}
+		return out, nil
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("telegram: %s must be a list of strings", key)
+			}
+			out = appendTrimmed(out, s)
+		}
+		return out, nil
+	case string:
+		var out []string
+		for _, s := range strings.Split(v, ",") {
+			out = appendTrimmed(out, s)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("telegram: %s must be a list of strings", key)
+	}
 }
 
 func parsePositiveIntOption(opts map[string]any, key string, def, limit int) (int, error) {

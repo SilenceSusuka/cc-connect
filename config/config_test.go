@@ -3983,6 +3983,8 @@ queue_size = 10
 rate_per_min = 30
 queue_dir = "/tmp/webhook-queue"
 legacy_token = false
+idempotency_ttl = "6h"
+failed_retention = "7d"
 
 [[webhook.callers]]
 name = "ci"
@@ -4027,6 +4029,12 @@ hmac_secret = "hmac-secret"
 	}
 	if wh.LegacyToken == nil || *wh.LegacyToken {
 		t.Fatal("expected legacy_token = false")
+	}
+	if wh.IdempotencyTTL != "6h" {
+		t.Errorf("IdempotencyTTL = %q, want 6h", wh.IdempotencyTTL)
+	}
+	if wh.FailedRetention != "7d" {
+		t.Errorf("FailedRetention = %q, want 7d", wh.FailedRetention)
 	}
 	if len(wh.Callers) != 1 {
 		t.Fatalf("Callers len = %d, want 1", len(wh.Callers))

@@ -127,17 +127,37 @@ func webhookOptions(cfg config.WebhookConfig, dataDir string) core.WebhookOption
 		queueDir = filepath.Join(dataDir, "webhook-queue")
 	}
 	return core.WebhookOptions{
-		Listen:      cfg.Listen,
-		Port:        cfg.Port,
-		Token:       cfg.Token,
-		Path:        cfg.Path,
-		AllowExec:   cfg.AllowExec != nil && *cfg.AllowExec,
-		QueueSize:   cfg.QueueSize,
-		RatePerMin:  cfg.RatePerMin,
-		Callers:     callers,
-		QueueDir:    queueDir,
-		LegacyToken: cfg.LegacyToken,
+		Listen:          cfg.Listen,
+		Port:            cfg.Port,
+		Token:           cfg.Token,
+		Path:            cfg.Path,
+		AllowExec:       cfg.AllowExec != nil && *cfg.AllowExec,
+		QueueSize:       cfg.QueueSize,
+		RatePerMin:      cfg.RatePerMin,
+		Callers:         callers,
+		QueueDir:        queueDir,
+		LegacyToken:     cfg.LegacyToken,
+		IdempotencyTTL:  parseWebhookDuration(cfg.IdempotencyTTL, 6*time.Hour),
+		FailedRetention: parseWebhookDuration(cfg.FailedRetention, 7*24*time.Hour),
 	}
+}
+
+func parseWebhookDuration(s string, def time.Duration) time.Duration {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return def
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		return d
+	}
+	if strings.HasSuffix(s, "d") {
+		days, err := strconv.ParseFloat(strings.TrimSuffix(s, "d"), 64)
+		if err == nil && days > 0 {
+			return time.Duration(days * float64(24*time.Hour))
+		}
+	}
+	slog.Warn("webhook: invalid duration, using default", "value", s, "default", def)
+	return def
 }
 
 // preScanLogMaxSizeFlag returns the value passed via --log-max-size before
