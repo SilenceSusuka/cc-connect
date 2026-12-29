@@ -476,20 +476,52 @@ level = "info" # debug, info, warn, error
 #
 # [webhook]
 # enabled = true
+# listen = "127.0.0.1"         # Bind address (default: 127.0.0.1). Use 0.0.0.0 / :: only behind a reverse proxy.
+#                              # 监听地址（默认 127.0.0.1）。仅在反向代理后才使用 0.0.0.0 / ::。
 # port = 9111                  # Listen port (default: 9111) / 监听端口（默认 9111）
-# token = "your-secret-token"  # Shared secret for auth; empty = no auth / 认证密钥；为空则不验证
+# token = "your-secret-token"  # Required unless [[webhook.callers]] define tokens. Legacy unrestricted caller named "default".
+#                              # 启用 webhook 时必须配置 token，或改用 [[webhook.callers]]。旧版单 token 等价于名为 default 的无限制调用方。
 # path = "/hook"               # URL path (default: "/hook") / URL 路径（默认 "/hook"）
+# allow_exec = false           # Allow `exec` payloads (default: false). Prompt requests are unaffected.
+#                              # 是否允许 exec（默认 false）。prompt 请求不受影响。
+# queue_size = 20              # Per-session in-memory queue when the session is busy (default: 20). Full → HTTP 429.
+#                              # 会话忙碌时的每会话队列容量（默认 20）。满则返回 HTTP 429。
+# rate_per_min = 60            # Per-caller request limit (default: 60). Excess → HTTP 429.
+#                              # 每个调用方每分钟请求上限（默认 60）。超出返回 HTTP 429。
+#
+# Auth: Authorization: Bearer <token> or X-Webhook-Token only. Query ?token= is rejected.
+# If both headers are present and differ, the request is rejected (401).
+# 认证只接受 Authorization: Bearer 或 X-Webhook-Token。不再接受 ?token= 查询参数。
+# 两个头同时存在且不一致时返回 401。
+#
+# Optional per-caller scoped tokens (in addition to, or instead of, the legacy token):
+# 可选的按调用方作用域 token（可与旧版 token 并存，或完全替代它）：
+#
+# [[webhook.callers]]
+# name = "ci"
+# token = "ci-secret-token"
+# projects = ["my-project"]          # empty = all projects / 空表示全部项目
+# session_keys = ["telegram:123:*"]  # exact keys or prefixes ending in * / 精确匹配或 * 前缀
+# allow_exec = false                 # effective only if global allow_exec is also true
+# hmac_secret = "ci-hmac-secret"     # if set, require X-Webhook-Timestamp + X-Webhook-Signature
+#
+# HMAC (when hmac_secret is set):
+#   X-Webhook-Timestamp: unix seconds (±300s)
+#   X-Webhook-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + body)>
+#
+# Optional JSON field `id` is an idempotency key (caller+id, 10 min TTL). Duplicates return 200 {"status":"duplicate"}.
+# 可选 JSON 字段 `id` 为幂等键（按 caller+id，10 分钟 TTL）。重复请求返回 200 {"status":"duplicate"}。
 #
 # Usage / 使用方式:
 #
 #   # Trigger an agent prompt / 触发 agent 执行
-#   curl -X POST http://localhost:9111/hook \
+#   curl -X POST http://127.0.0.1:9111/hook \
 #     -H "Authorization: Bearer your-secret-token" \
 #     -H "Content-Type: application/json" \
-#     -d '{"session_key":"telegram:123:123","prompt":"review latest commit","event":"git:commit"}'
+#     -d '{"session_key":"telegram:123:123","prompt":"review latest commit","event":"git:commit","id":"commit-abc"}'
 #
-#   # Execute a shell command / 执行 shell 命令
-#   curl -X POST http://localhost:9111/hook \
+#   # Execute a shell command (requires allow_exec = true) / 执行 shell 命令（需要 allow_exec = true）
+#   curl -X POST http://127.0.0.1:9111/hook \
 #     -H "Authorization: Bearer your-secret-token" \
 #     -H "Content-Type: application/json" \
 #     -d '{"session_key":"telegram:123:123","exec":"git log -3 --oneline","event":"git:push"}'
@@ -497,7 +529,7 @@ level = "info" # debug, info, warn, error
 #   # Git post-commit hook example (.git/hooks/post-commit):
 #   # #!/bin/sh
 #   # MSG=$(git log -1 --pretty=format:"%s")
-#   # curl -sX POST http://localhost:9111/hook \
+#   # curl -sX POST http://127.0.0.1:9111/hook \
 #   #   -H "Authorization: Bearer your-secret-token" \
 #   #   -H "Content-Type: application/json" \
 #   #   -d "{\"session_key\":\"telegram:123:123\",\"event\":\"git:commit\",\"prompt\":\"New commit: $MSG. Review it briefly.\"}"

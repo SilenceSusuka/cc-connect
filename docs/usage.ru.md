@@ -961,7 +961,7 @@ shell_profile = "source ~/.config/fish/config.fish"
 - **Команда `/shell`** — интерактивные команды оболочки из чата
 - **Cron-задачи с exec** — записи `[[cron]]` с полем `exec`
 - **Обработчики** — записи `[[hooks]]` с `type = "command"`
-- **Webhook с exec** — webhook-запросы с полем `exec`
+- **Webhook с exec** — webhook-запросы с полем `exec` (выключено, пока не задано `[webhook] allow_exec = true`)
 
 ---
 

@@ -203,10 +203,25 @@ func (c BackgroundConfig) Resolve() (enabled bool, maxTasks int) {
 
 // WebhookConfig controls the external HTTP webhook endpoint.
 type WebhookConfig struct {
-	Enabled *bool  `toml:"enabled"`         // default false
-	Port    int    `toml:"port,omitempty"`  // listen port; default 9111
-	Token   string `toml:"token,omitempty"` // shared secret for authentication; empty = no auth
-	Path    string `toml:"path,omitempty"`  // URL path prefix; default "/hook"
+	Enabled    *bool                 `toml:"enabled"`                // default false
+	Listen     string                `toml:"listen,omitempty"`       // bind address; default "127.0.0.1"
+	Port       int                   `toml:"port,omitempty"`         // listen port; default 9111
+	Token      string                `toml:"token,omitempty"`        // shared secret; required unless [[webhook.callers]] set tokens
+	Path       string                `toml:"path,omitempty"`         // URL path prefix; default "/hook"
+	AllowExec  *bool                 `toml:"allow_exec,omitempty"`   // allow exec payloads; default false
+	QueueSize  int                   `toml:"queue_size,omitempty"`   // per-session busy queue; default 20
+	RatePerMin int                   `toml:"rate_per_min,omitempty"` // per-caller requests per minute; default 60
+	Callers    []WebhookCallerConfig `toml:"callers,omitempty"`
+}
+
+// WebhookCallerConfig is one named webhook credential with optional scope.
+type WebhookCallerConfig struct {
+	Name        string   `toml:"name"`
+	Token       string   `toml:"token"`
+	Projects    []string `toml:"projects,omitempty"`     // empty = all projects
+	SessionKeys []string `toml:"session_keys,omitempty"` // exact keys or prefixes ending in *; empty = all
+	AllowExec   *bool    `toml:"allow_exec,omitempty"`   // default false; also requires global allow_exec
+	HMACSecret  string   `toml:"hmac_secret,omitempty"`
 }
 
 // BridgeConfig controls the WebSocket bridge for external platform adapters.
