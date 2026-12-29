@@ -2371,6 +2371,7 @@ func (p *Platform) Stop() error {
 	if cancel != nil {
 		cancel()
 	}
+	stopGroupHistoryStore(p.groupHistory)
 	return nil
 }
 

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1493,5 +1494,315 @@ func TestWebhookServer_DuplicateWaitsUntilPersisted(t *testing.T) {
 	}
 	if got["status"] != "in_progress" || (got["state"] != "queued" && got["state"] != "running") {
 		t.Errorf("duplicate = %#v, want in_progress queued|running", got)
+	}
+}
+
+func readWebhookFailedJob(t *testing.T, dir string) webhookPersistedJob {
+	t.Helper()
+	failedDir := filepath.Join(dir, webhookFailedDirName)
+	deadline := time.Now().Add(5 * time.Second)
+	var names []string
+	for time.Now().Before(deadline) {
+		names = webhookQueueJSONFiles(t, failedDir)
+		if len(names) > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(names) == 0 {
+		t.Fatalf("expected job in failed/, queue=%v", webhookQueueJSONFiles(t, dir))
+	}
+	data, err := os.ReadFile(filepath.Join(failedDir, names[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored webhookPersistedJob
+	if err := json.Unmarshal(data, &stored); err != nil {
+		t.Fatal(err)
+	}
+	return stored
+}
+
+type webhookResultErrorSession struct {
+	stubAgentSession
+	events chan Event
+}
+
+func (s *webhookResultErrorSession) Send(string, string, []ImageAttachment, []FileAttachment) error {
+	s.events <- Event{Type: EventResult, Done: true, Error: errors.New("SSE disconnected, reconnecting")}
+	return nil
+}
+
+func (s *webhookResultErrorSession) Events() <-chan Event { return s.events }
+
+type webhookResultErrorAgent struct{ stubAgent }
+
+func (a *webhookResultErrorAgent) StartSession(context.Context, string) (AgentSession, error) {
+	return &webhookResultErrorSession{events: make(chan Event, 2)}, nil
+}
+
+func TestWebhookServer_EventResultErrorRecordsFailed(t *testing.T) {
+	dir := t.TempDir()
+	ws, _, _ := newWebhookEngineWith(t, WebhookOptions{Token: "secret", Path: "/hook", QueueDir: dir}, &webhookResultErrorAgent{})
+	key := "test:result-error"
+	body, _ := json.Marshal(WebhookRequest{ID: "res-err-1", SessionKey: key, Prompt: "do it", Project: "demo", Event: "git:x", Silent: true})
+	w := httptest.NewRecorder()
+	ws.handleHook(w, webhookAuthRequest(t, http.MethodPost, "/hook", "secret", body))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("admit: expected 202, got %d %s", w.Code, w.Body.String())
+	}
+	waitWebhookState(t, ws, "default", "res-err-1", "failed")
+	stored := readWebhookFailedJob(t, dir)
+	if stored.Reason == "" || stored.Reason == "cancelled" || stored.Reason == "delivery failed" {
+		t.Fatalf("reason = %q, want execution failed", stored.Reason)
+	}
+}
+
+type webhookFailFinalizeCard struct{}
+
+func (c *webhookFailFinalizeCard) Update(context.Context, string) error { return nil }
+func (c *webhookFailFinalizeCard) Finalize(context.Context, string) error {
+	return errors.New("finalize boom")
+}
+func (c *webhookFailFinalizeCard) Failed() bool { return false }
+
+type webhookFailStreamPlatform struct {
+	stubProactiveSendPlatform
+}
+
+func (p *webhookFailStreamPlatform) CreateStreamingCard(context.Context, any) (StreamingCard, error) {
+	return &webhookFailFinalizeCard{}, nil
+}
+
+func (p *webhookFailStreamPlatform) Reply(context.Context, any, string) error {
+	return errors.New("platform reply boom")
+}
+
+func (p *webhookFailStreamPlatform) Send(context.Context, any, string) error {
+	return errors.New("platform send boom")
+}
+
+func TestWebhookServer_StreamCardFallbackDeliveryFailureRecordsDeliveryFailed(t *testing.T) {
+	dir := t.TempDir()
+	p := &webhookFailStreamPlatform{
+		stubProactiveSendPlatform: stubProactiveSendPlatform{
+			stubMediaPlatform: stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}},
+		},
+	}
+	e := NewEngine("demo", &webhookQuickAgent{}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	ws := newTestWebhook(t, WebhookOptions{Token: "secret", Path: "/hook", QueueDir: dir})
+	ws.RegisterEngine("demo", e)
+	key := "test:stream-del"
+	body, _ := json.Marshal(WebhookRequest{ID: "stream-del-1", SessionKey: key, Prompt: "hi", Project: "demo", Event: "git:x", Silent: true})
+	w := httptest.NewRecorder()
+	ws.handleHook(w, webhookAuthRequest(t, http.MethodPost, "/hook", "secret", body))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("admit: expected 202, got %d %s", w.Code, w.Body.String())
+	}
+	waitWebhookState(t, ws, "default", "stream-del-1", "failed")
+	stored := readWebhookFailedJob(t, dir)
+	if stored.Reason != "delivery failed" {
+		t.Fatalf("reason = %q, want delivery failed", stored.Reason)
+	}
+}
+
+type webhookLateSendSession struct {
+	stubAgentSession
+	events     chan Event
+	continueCh chan struct{}
+}
+
+func (s *webhookLateSendSession) Send(string, string, []ImageAttachment, []FileAttachment) error {
+	s.events <- Event{Type: EventResult, Content: "late-ok", Done: true}
+	<-s.continueCh
+	return errors.New("late send boom")
+}
+
+func (s *webhookLateSendSession) Events() <-chan Event { return s.events }
+
+type webhookLateSendAgent struct {
+	stubAgent
+	sess *webhookLateSendSession
+}
+
+func (a *webhookLateSendAgent) StartSession(context.Context, string) (AgentSession, error) {
+	return a.sess, nil
+}
+
+func TestWebhookServer_LateSendErrorAfterEventResultRecordsDeliveryFailed(t *testing.T) {
+	dir := t.TempDir()
+	sess := &webhookLateSendSession{events: make(chan Event, 2), continueCh: make(chan struct{})}
+	ws, _, p := newWebhookEngineWith(t, WebhookOptions{Token: "secret", Path: "/hook", QueueDir: dir}, &webhookLateSendAgent{sess: sess})
+	key := "test:late-send"
+	body, _ := json.Marshal(WebhookRequest{ID: "late-1", SessionKey: key, Prompt: "hi", Project: "demo", Event: "git:x", Silent: true})
+	w := httptest.NewRecorder()
+	ws.handleHook(w, webhookAuthRequest(t, http.MethodPost, "/hook", "secret", body))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("admit: expected 202, got %d %s", w.Code, w.Body.String())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, sent := range p.getSent() {
+			if strings.Contains(sent, "late-ok") {
+				close(sess.continueCh)
+				waitWebhookState(t, ws, "default", "late-1", "failed")
+				stored := readWebhookFailedJob(t, dir)
+				if stored.Reason != "delivery failed" {
+					t.Fatalf("reason = %q, want delivery failed", stored.Reason)
+				}
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("did not observe EventResult delivery, sent=%v", p.getSent())
+}
+
+type webhookTwoTurnSession struct {
+	stubAgentSession
+	started chan struct{}
+	release chan struct{}
+	events  chan Event
+	sends   atomic.Int32
+}
+
+func (s *webhookTwoTurnSession) Send(string, string, []ImageAttachment, []FileAttachment) error {
+	n := s.sends.Add(1)
+	if n == 1 {
+		select {
+		case <-s.started:
+		default:
+			close(s.started)
+		}
+		<-s.release
+		s.events <- Event{Type: EventResult, Content: "webhook-ok", Done: true}
+		return nil
+	}
+	s.events <- Event{Type: EventError, Error: errors.New("queued boom"), Done: true}
+	return nil
+}
+
+func (s *webhookTwoTurnSession) Events() <-chan Event { return s.events }
+
+type webhookTwoTurnAgent struct {
+	stubAgent
+	sess *webhookTwoTurnSession
+}
+
+func (a *webhookTwoTurnAgent) StartSession(context.Context, string) (AgentSession, error) {
+	return a.sess, nil
+}
+
+func TestWebhookServer_LaterQueuedTurnFailureDoesNotOverwriteWebhookDone(t *testing.T) {
+	dir := t.TempDir()
+	sess := &webhookTwoTurnSession{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		events:  make(chan Event, 4),
+	}
+	ws, e, p := newWebhookEngineWith(t, WebhookOptions{Token: "secret", Path: "/hook", QueueDir: dir}, &webhookTwoTurnAgent{sess: sess})
+	key := "test:queue-overwrite"
+	body, _ := json.Marshal(WebhookRequest{ID: "qw-1", SessionKey: key, Prompt: "webhook first", Project: "demo", Event: "git:x", Silent: true})
+	w := httptest.NewRecorder()
+	ws.handleHook(w, webhookAuthRequest(t, http.MethodPost, "/hook", "secret", body))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("admit: expected 202, got %d %s", w.Code, w.Body.String())
+	}
+	select {
+	case <-sess.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("job did not start")
+	}
+	queued := &Message{SessionKey: key, Platform: "test", Content: "later fail", MessageID: "queued-1", ReplyCtx: "reply", UserID: "u1"}
+	if !e.queueMessageForBusySession(p, queued, e.interactiveKeyForSessionKey(key)) {
+		t.Fatal("failed to queue follow-up message")
+	}
+	close(sess.release)
+	waitWebhookState(t, ws, "default", "qw-1", "done")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if sess.sends.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sess.sends.Load() < 2 {
+		t.Fatalf("queued turn did not run, sends=%d", sess.sends.Load())
+	}
+	if got := ws.lookupJobState("default", "qw-1"); got != "done" {
+		t.Fatalf("later turn overwrote webhook result: state=%q", got)
+	}
+	if len(webhookQueueJSONFiles(t, dir)) != 0 {
+		t.Fatalf("successful webhook job should be removed, files=%v", webhookQueueJSONFiles(t, dir))
+	}
+	if len(webhookQueueJSONFiles(t, filepath.Join(dir, webhookFailedDirName))) != 0 {
+		t.Fatal("webhook job must not land in failed/ because of a later queued turn")
+	}
+}
+
+type webhookCancelTurnSession struct {
+	stubAgentSession
+	started  chan struct{}
+	cancelCh chan struct{}
+	events   chan Event
+}
+
+func (s *webhookCancelTurnSession) Send(string, string, []ImageAttachment, []FileAttachment) error {
+	select {
+	case <-s.started:
+	default:
+		close(s.started)
+	}
+	<-s.cancelCh
+	s.events <- Event{Type: EventResult, Done: true}
+	return nil
+}
+
+func (s *webhookCancelTurnSession) Events() <-chan Event { return s.events }
+
+func (s *webhookCancelTurnSession) CancelTurn() error {
+	select {
+	case <-s.cancelCh:
+	default:
+		close(s.cancelCh)
+	}
+	return nil
+}
+
+type webhookCancelTurnAgent struct {
+	stubAgent
+	sess *webhookCancelTurnSession
+}
+
+func (a *webhookCancelTurnAgent) StartSession(context.Context, string) (AgentSession, error) {
+	return a.sess, nil
+}
+
+func TestWebhookServer_CancelTurnRecordsCancelled(t *testing.T) {
+	dir := t.TempDir()
+	sess := &webhookCancelTurnSession{
+		started:  make(chan struct{}),
+		cancelCh: make(chan struct{}),
+		events:   make(chan Event, 2),
+	}
+	ws, e, p := newWebhookEngineWith(t, WebhookOptions{Token: "secret", Path: "/hook", QueueDir: dir}, &webhookCancelTurnAgent{sess: sess})
+	key := "test:cancel-turn"
+	body, _ := json.Marshal(WebhookRequest{ID: "ct-1", SessionKey: key, Prompt: "hang", Project: "demo", Event: "git:hang", Silent: true})
+	w := httptest.NewRecorder()
+	ws.handleHook(w, webhookAuthRequest(t, http.MethodPost, "/hook", "secret", body))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("admit: expected 202, got %d %s", w.Code, w.Body.String())
+	}
+	select {
+	case <-sess.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("job did not start")
+	}
+	e.cmdStop(p, &Message{SessionKey: key, Content: "/stop", ReplyCtx: "rctx"})
+	waitWebhookState(t, ws, "default", "ct-1", "cancelled")
+	stored := readWebhookFailedJob(t, dir)
+	if stored.Reason != "cancelled" {
+		t.Fatalf("reason = %q, want cancelled", stored.Reason)
 	}
 }
