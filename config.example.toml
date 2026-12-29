@@ -519,20 +519,24 @@ level = "info" # debug, info, warn, error
 #
 # Optional JSON field `id` is an idempotency key (caller+id). queued/running IDs never expire;
 # TTL (idempotency_ttl, default 6h) starts at a terminal state. A concurrent duplicate of an
-# in-progress job returns 409 {"status":"in_progress","id":"...","state":"queued|running"}.
-# Duplicates of a finished job return 200 {"status":"duplicate","id":"...","state":"done|failed|quarantined"}.
+# in-progress job returns 409 {"status":"in_progress","id":"...","state":"queued|running"}
+# only after the first request's job is durably persisted (queued/running). Duplicates that
+# arrive while the first request is still persisting wait up to 5s for that outcome.
+# Duplicates of a finished job return 200 {"status":"duplicate","id":"...","state":"done|failed|quarantined|cancelled"}.
 # A rejected request (429/4xx/5xx) releases the id so the same id can be retried. Delivery
 # (engine, platform, reply context) is validated before HTTP 202; invalid session_key/platform
 # never returns 202. Execution is at-least-once: consumers should dedupe by id.
 # 可选 JSON 字段 `id` 为幂等键（按 caller+id）。queued/running 的 id 不会过期；TTL 从终态开始。
-# 进行中的重复请求返回 409 in_progress；终态重复请求返回 200 duplicate，均带 state。
-# 被拒绝的请求会释放 id。返回 202 之前会同步校验 engine/platform/回复上下文。投递至少一次，调用方应按 id 去重。
+# 409 in_progress 表示该 id 已持久化且处于 queued/running；持久化完成前的重复请求会等待最多 5s。
+# 终态重复请求返回 200 duplicate，均带 state。被拒绝的请求会释放 id。返回 202 之前会同步校验
+# engine/platform/回复上下文。投递至少一次，调用方应按 id 去重。
 #
 # Query job state (same auth as POST, same rate limit): GET <path>/status?id=<id>
-# → {"id":"...","state":"queued|running|done|failed|quarantined|unknown"}
+# → {"id":"...","state":"queued|running|done|failed|quarantined|cancelled|unknown"}
 # 查询任务状态（认证与限流与 POST 相同）：GET <path>/status?id=<id>
 #
-# Prompt jobs that fail or are cancelled move to <queue_dir>/failed/ with a reason field.
+# Prompt jobs that fail, fail to deliver, or are cancelled (/stop) move to <queue_dir>/failed/
+# with a reason field. Cancelled jobs are never auto-replayed.
 # Jobs whose caller is gone or no longer authorized move to <queue_dir>/quarantine/ and are
 # never executed. Engine shutdown mid-run keeps the file (state queued) for the next start.
 # On shutdown, in-flight jobs may finish (bounded wait); remaining prompt jobs stay on disk
@@ -1508,10 +1512,19 @@ app_secret = "your-feishu-app-secret"
 # group_history_log_dir = ""        # Optional append-only JSONL of group messages this process sees (empty = disabled).
 #                                   # Requires group_chat_history_share. Process-wide: the first non-empty dir wins.
 #                                   # Files: <dir>/<chat_id>/YYYY-MM-DD.jsonl (UTC). At-least-once; consumers dedupe by chat_id+msg_id.
+#                                   # Writes are async (bounded queue); message handling never waits on disk.
+#                                   # On Windows, file mode bits do not restrict access — pre-create the directory
+#                                   # with a restrictive ACL (SYSTEM + the service account only).
 #                                   # 可选：把本进程看到的群消息追加写入 JSONL（空=关闭）。需同时开启 group_chat_history_share。
 #                                   # 进程内第一个非空目录生效。按 UTC 日期分文件。至少一次投递，读取方按 chat_id+msg_id 去重。
+#                                   # Windows 上 Unix 文件权限不限制访问，请预先用 ACL 收紧目录权限。
 # group_history_log_chats = []      # Chat IDs to log (strings). Empty = all groups this process records.
-#                                   # 要写入日志的群 ID 列表（字符串）。空表示记录所有群。
+#                                   # Strongly recommended: always set this so a misconfigured bot cannot log every group.
+#                                   # 要写入日志的群 ID 列表（字符串）。空表示记录所有群。强烈建议始终设置。
+# group_history_log_retention = "7d"  # Delete UTC day files older than this (startup + daily). "0" disables age prune.
+# group_history_log_max_mb = 200      # When total JSONL size exceeds this, delete oldest day files. 0 = no size cap.
+# group_history_log_redact = true     # Mask bot tokens, API keys, Bearer, PEM, password=/token=/key=/secret=, URL userinfo.
+# group_history_log_unauthorized = false # If false, do not JSONL-log users rejected by allow_from (still kept in memory).
 
 # Matrix (uncomment to enable / 取消注释以启用)
 # 1. Create an account on your Matrix homeserver (matrix.org or self-hosted)

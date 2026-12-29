@@ -5855,10 +5855,13 @@ func (e *Engine) processInteractiveMessageWithResult(p Platform, msg *Message, s
 		}
 	}()
 
-	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, lockGen)
-	if e.ctx.Err() != nil {
+	result = e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, lockGen)
+	switch {
+	case result == turnResultDeliveryFailed:
+		// Keep: a delivered-failed reply must not be auto-retried as success.
+	case e.ctx.Err() != nil:
 		result = turnResultRetryable
-	} else if state.userStopped() {
+	case result == turnResultOK && (state.isStopped() || state.userStopped()):
 		result = turnResultCancelled
 	}
 	e.settleLaneAfterTurn(state, sessions)
@@ -7806,7 +7809,14 @@ func (e *Engine) agentErrorReply(err error) (string, string) {
 	return fmt.Sprintf(e.i18n.T(MsgError), errMsg), "agent_error"
 }
 
-func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) {
+func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) (result interactiveTurnResult) {
+	setTurnResult := func(r interactiveTurnResult) {
+		if r != turnResultDeliveryFailed && e.ctx.Err() != nil {
+			result = turnResultRetryable
+			return
+		}
+		result = r
+	}
 	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
 	taskSessionKey := state.currentTaskSessionKey
@@ -8048,6 +8058,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			} else {
 				sp.discard()
 			}
+			setTurnResult(turnResultCancelled)
 			return
 		case event, ok = <-events:
 			if !ok {
@@ -8100,6 +8111,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				} else if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(e.sendWithError(p, replyCtx, userMsg))); err != nil {
 					slog.Warn("task error delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
 				}
+				setTurnResult(turnResultFailed)
 				return
 			}
 			continue
@@ -8121,6 +8133,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			e.notifyDroppedQueuedMessagesWithText(state, e.i18n.T(MsgQueuedMessageTimedOut))
 			e.cleanupInteractiveState(sessionKey, state)
+			setTurnResult(turnResultFailed)
 			return
 		case <-turnDeadlineCh:
 			expireTurn()
@@ -8153,17 +8166,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					state.eventsNeedResync = true
 					state.mu.Unlock()
 					e.cleanupInteractiveState(sessionKey, state)
+					setTurnResult(turnResultFailed)
 					return
 				}
 			}
 			// Graceful exit path: cleanupInteractiveState closes the session,
 			// but eventsNeedResync=false so the next --resume works correctly.
 			e.cleanupInteractiveState(sessionKey, state)
+			setTurnResult(turnResultFailed)
 			return
 		case <-e.ctx.Done():
 			state.mu.Lock()
 			state.eventsNeedResync = true
 			state.mu.Unlock()
+			setTurnResult(turnResultRetryable)
 			return
 		}
 
@@ -8172,6 +8188,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Lock()
 			state.eventsNeedResync = true
 			state.mu.Unlock()
+			setTurnResult(turnResultCancelled)
 			return
 		}
 
@@ -9441,6 +9458,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 								if err := e.sendAlreadyRenderedWithError(p, replyCtx, finalCard); err != nil {
 									slog.Error("failed to send rich card reply", "error", err)
 									recordDelivery(deliveryOutcomeForSend(err))
+									if deliveryOutcomeForSend(err) == DeliveryFailed {
+										setTurnResult(turnResultDeliveryFailed)
+									}
 									return
 								}
 							}
@@ -9449,6 +9469,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						if err := e.sendAlreadyRenderedWithError(p, replyCtx, finalCard); err != nil {
 							slog.Error("failed to send rich card reply", "error", err)
 							recordDelivery(deliveryOutcomeForSend(err))
+							if deliveryOutcomeForSend(err) == DeliveryFailed {
+								setTurnResult(turnResultDeliveryFailed)
+							}
 							return
 						}
 					}
@@ -9494,6 +9517,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if unsent != "" || (commentaryTextSurfaced && statusFooter != "") {
 						if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError); err != nil {
 							recordDelivery(deliveryOutcomeForSend(err))
+							if deliveryOutcomeForSend(err) == DeliveryFailed {
+								setTurnResult(turnResultDeliveryFailed)
+							}
 							return
 						}
 					}
@@ -9504,6 +9530,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if metaOnly != "" || statusFooter != "" {
 						if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, metaOnly, statusFooter, sendWorkspaceWithError); err != nil {
 							recordDelivery(deliveryOutcomeForSend(err))
+							if deliveryOutcomeForSend(err) == DeliveryFailed {
+								setTurnResult(turnResultDeliveryFailed)
+							}
 							return
 						}
 					}
@@ -9514,6 +9543,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					slog.Debug("EventResult: sending via p.Send (preview inactive or failed)", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 					if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError); err != nil {
 						recordDelivery(deliveryOutcomeForSend(err))
+						if deliveryOutcomeForSend(err) == DeliveryFailed {
+							setTurnResult(turnResultDeliveryFailed)
+						}
 						return
 					}
 				}
@@ -9838,6 +9870,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Saving or sending the notice can race with /stop.
 				if state.isStopped() || e.ctx.Err() != nil || !session.ownsBusyLock(lockGen) {
 					sp.discard()
+					if state.isStopped() {
+						setTurnResult(turnResultCancelled)
+					} else if e.ctx.Err() != nil {
+						setTurnResult(turnResultRetryable)
+					} else {
+						setTurnResult(turnResultFailed)
+					}
 					return
 				}
 				event.Error = event.ResumeFailure.RetryFresh()
@@ -9897,11 +9936,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if agentSession == nil || !agentSession.Alive() {
 				e.cleanupInteractiveStateForRestart(sessionKey, state)
 			}
+			setTurnResult(turnResultFailed)
 			return
 		}
 	}
 
 channelClosed:
+	setTurnResult(turnResultFailed)
 	e.taskStatuses.Transition(taskSessionKey, msgID, TaskFailed)
 	// Channel closed - process exited unexpectedly
 	slog.Warn("agent process exited", "session_key", sessionKey)
@@ -9977,6 +10018,7 @@ channelClosed:
 		sp.discard()
 		return
 	}
+	return
 }
 
 func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen int) []ToolStep {

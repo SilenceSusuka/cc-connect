@@ -285,7 +285,30 @@ func New(opts map[string]any) (core.Platform, error) {
 		if err != nil {
 			return nil, err
 		}
-		configureSharedGroupHistoryLog(logDir, logChats)
+		logRedact, err := parseBoolOption(opts, "group_history_log_redact", true)
+		if err != nil {
+			return nil, err
+		}
+		logUnauthorized, err := parseBoolOption(opts, "group_history_log_unauthorized", false)
+		if err != nil {
+			return nil, err
+		}
+		logRetention, err := parseLogRetentionOption(opts)
+		if err != nil {
+			return nil, err
+		}
+		logMaxBytes, err := parseLogMaxBytesOption(opts)
+		if err != nil {
+			return nil, err
+		}
+		configureSharedGroupHistoryLog(groupHistoryLogConfig{
+			dir:          logDir,
+			chats:        logChats,
+			redact:       logRedact,
+			unauthorized: logUnauthorized,
+			retention:    logRetention,
+			maxBytes:     logMaxBytes,
+		})
 	}
 	historyActor, _, _ := strings.Cut(token, ":")
 
@@ -587,8 +610,9 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	if !core.AllowList(p.allowFrom, userID) {
 		slog.Debug("telegram: message from unauthorized user", "user", userID)
 		// The chat (allow_chat) decides what may be observed; allow_from only
-		// decides who may trigger a turn.
-		p.recordGroupHistory(msg, historyScope, "")
+		// decides who may trigger a turn. JSONL omits these senders unless
+		// group_history_log_unauthorized is set.
+		p.recordGroupHistory(msg, historyScope, "", p.skipUnauthorizedJSONL())
 		return
 	}
 
@@ -600,7 +624,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	if isGroup && !p.groupReplyAll {
 		slog.Debug("telegram: checking group message", "text_len", len(msg.Text), "is_command", isCommand(msg))
 		if !p.isDirectedAtBot(msg) {
-			p.recordGroupHistory(msg, historyScope, "")
+			p.recordGroupHistory(msg, historyScope, "", false)
 			return
 		}
 	}
@@ -618,7 +642,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			entries, historyCommit = p.groupHistory.snapshot(historyScope, p.historyViewer(sessionKey), p.groupHistoryMaxChars)
 			historyText = formatGroupHistory(entries)
 		}
-		p.recordGroupHistory(msg, historyScope, p.historyViewer(sessionKey))
+		p.recordGroupHistory(msg, historyScope, p.historyViewer(sessionKey), false)
 	}
 	var delivery *strictTelegramDelivery
 	if p.strictInbound {

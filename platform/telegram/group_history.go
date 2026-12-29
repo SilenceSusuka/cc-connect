@@ -1,14 +1,12 @@
 package telegram
 
 import (
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -37,14 +35,17 @@ import (
 // agent already has them in its conversation.
 
 const (
-	defaultGroupHistoryMaxEntries = 50
-	defaultGroupHistoryMaxChars   = 8000
-	groupHistoryEntryMaxRunes     = 1000
-	groupHistoryLogMaxRunes       = 8000
-	maxGroupHistoryEntriesLimit   = 1000
-	maxGroupHistoryCharsLimit     = 200000
-	groupHistoryLogDirPerm        = os.FileMode(0o700)
-	groupHistoryLogFilePerm       = os.FileMode(0o600)
+	defaultGroupHistoryMaxEntries   = 50
+	defaultGroupHistoryMaxChars     = 8000
+	groupHistoryEntryMaxRunes       = 1000
+	groupHistoryLogMaxRunes         = 8000
+	maxGroupHistoryEntriesLimit     = 1000
+	maxGroupHistoryCharsLimit       = 200000
+	groupHistoryLogDirPerm          = os.FileMode(0o700)
+	groupHistoryLogFilePerm         = os.FileMode(0o600)
+	groupHistoryLogQueueSize        = 1000
+	defaultGroupHistoryLogMaxMB     = 200
+	defaultGroupHistoryLogRetention = 7 * 24 * time.Hour
 )
 
 type groupHistoryEntry struct {
@@ -58,6 +59,7 @@ type groupHistoryEntry struct {
 	senderBot  bool
 	sentAt     time.Time
 	text       string
+	skipJSONL  bool // true when this entry must not be written to the JSONL log
 }
 
 type groupHistoryScope struct {
@@ -67,13 +69,22 @@ type groupHistoryScope struct {
 }
 
 type groupHistoryStore struct {
-	mu         sync.Mutex
-	maxEntries int
-	nextID     uint64
-	scopes     map[string]*groupHistoryScope
-	logDir     string
-	logChats   map[string]struct{} // nil/empty = all groups
-	logMu      sync.Mutex          // serializes JSONL writes
+	mu              sync.Mutex
+	maxEntries      int
+	nextID          uint64
+	scopes          map[string]*groupHistoryScope
+	logDir          string
+	logChats        map[string]struct{} // nil/empty = all groups
+	logRedact       bool
+	logUnauthorized bool
+	logRetention    time.Duration
+	logMaxBytes     int64
+	logCh           chan groupHistoryLogJob
+	logStop         chan struct{}
+	logStopOnce     sync.Once
+	logWG           sync.WaitGroup
+	logDrops        atomic.Int64
+	logDropWarnAt   atomic.Int64
 }
 
 type groupHistoryLogLine struct {
@@ -134,11 +145,20 @@ func chatIDSet(chats []string) map[string]struct{} {
 	return out
 }
 
+type groupHistoryLogConfig struct {
+	dir          string
+	chats        []string
+	redact       bool
+	unauthorized bool
+	retention    time.Duration
+	maxBytes     int64
+}
+
 // configureSharedGroupHistoryLog attaches an append-only JSONL writer to the
 // process-wide store. The first non-empty directory wins; later disagreements
 // are logged and ignored. No-op when dir is empty.
-func configureSharedGroupHistoryLog(dir string, chats []string) {
-	dir = strings.TrimSpace(dir)
+func configureSharedGroupHistoryLog(cfg groupHistoryLogConfig) {
+	dir := strings.TrimSpace(cfg.dir)
 	if dir == "" {
 		return
 	}
@@ -152,13 +172,30 @@ func configureSharedGroupHistoryLog(dir string, chats []string) {
 	defer s.mu.Unlock()
 	if s.logDir == "" {
 		s.logDir = dir
-		s.logChats = chatIDSet(chats)
+		s.logChats = chatIDSet(cfg.chats)
+		s.logRedact = cfg.redact
+		s.logUnauthorized = cfg.unauthorized
+		s.logRetention = cfg.retention
+		s.logMaxBytes = cfg.maxBytes
+		s.startLogWriter()
 		return
 	}
 	if s.logDir != dir {
 		slog.Warn("telegram: group_history_log_dir differs across platforms; using the first directory",
 			"dir", s.logDir, "ignored", dir)
 	}
+}
+
+func stopGroupHistoryStore(s *groupHistoryStore) {
+	if s == nil {
+		return
+	}
+	s.logStopOnce.Do(func() {
+		if s.logStop != nil {
+			close(s.logStop)
+		}
+	})
+	s.logWG.Wait()
 }
 
 func (s *groupHistoryStore) scope(key string) *groupHistoryScope {
@@ -208,6 +245,7 @@ func (s *groupHistoryStore) remember(scopeKey string, e groupHistoryEntry, origi
 			return
 		}
 		e.origins, e.sentAt = old.origins, old.sentAt
+		e.skipJSONL = old.skipJSONL || e.skipJSONL
 		sc.entries = append(sc.entries[:i], sc.entries[i+1:]...)
 		op = "edit"
 	}
@@ -221,8 +259,11 @@ func (s *groupHistoryStore) remember(scopeKey string, e groupHistoryEntry, origi
 		sc.entries = append(sc.entries[:0:0], sc.entries[over:]...)
 	}
 	logDir, logChats := s.logDir, s.logChats
+	skipJSONL := e.skipJSONL
 	s.mu.Unlock()
-	s.writeHistoryLog(logDir, logChats, op, e, logText)
+	if !skipJSONL {
+		s.writeHistoryLog(logDir, logChats, op, e, logText)
+	}
 }
 
 func (s *groupHistoryStore) forget(scopeKey string, msgID int) {
@@ -243,66 +284,8 @@ func (s *groupHistoryStore) forget(scopeKey string, msgID int) {
 	}
 	logDir, logChats := s.logDir, s.logChats
 	s.mu.Unlock()
-	if removed != nil {
+	if removed != nil && !removed.skipJSONL {
 		s.writeHistoryLog(logDir, logChats, "delete", *removed, "")
-	}
-}
-
-func (s *groupHistoryStore) writeHistoryLog(dir string, chats map[string]struct{}, op string, e groupHistoryEntry, text string) {
-	if s == nil || dir == "" {
-		return
-	}
-	chatID := strconv.FormatInt(e.chatID, 10)
-	if len(chats) > 0 {
-		if _, ok := chats[chatID]; !ok {
-			return
-		}
-	}
-	rec := groupHistoryLogLine{
-		TS:       time.Now().UTC().Format(time.RFC3339),
-		Op:       op,
-		ChatID:   chatID,
-		ThreadID: e.threadID,
-		MsgID:    e.msgID,
-	}
-	if op != "delete" {
-		rec.SenderName = e.senderName
-		if e.senderID != 0 {
-			rec.SenderID = strconv.FormatInt(e.senderID, 10)
-		}
-		rec.IsBot = e.senderBot
-		rec.Text = text
-	}
-	line, err := json.Marshal(rec)
-	if err != nil {
-		slog.Warn("telegram: marshal group history log", "error", err)
-		return
-	}
-	line = append(line, '\n')
-	day := time.Now().UTC().Format("2006-01-02")
-	chatDir := filepath.Join(dir, chatID)
-	path := filepath.Join(chatDir, day+".jsonl")
-
-	s.logMu.Lock()
-	defer s.logMu.Unlock()
-	if err := os.MkdirAll(chatDir, groupHistoryLogDirPerm); err != nil {
-		slog.Warn("telegram: create group history log dir", "dir", chatDir, "error", err)
-		return
-	}
-	if err := os.Chmod(dir, groupHistoryLogDirPerm); err != nil {
-		slog.Debug("telegram: chmod group history log dir", "dir", dir, "error", err)
-	}
-	if err := os.Chmod(chatDir, groupHistoryLogDirPerm); err != nil {
-		slog.Debug("telegram: chmod group history log chat dir", "dir", chatDir, "error", err)
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, groupHistoryLogFilePerm)
-	if err != nil {
-		slog.Warn("telegram: open group history log", "path", path, "error", err)
-		return
-	}
-	defer f.Close()
-	if _, err := f.Write(line); err != nil {
-		slog.Warn("telegram: write group history log", "path", path, "error", err)
 	}
 }
 
@@ -500,6 +483,15 @@ func groupHistoryScopeKey(chatID int64, threadID int) string {
 	return "chat:" + buildChannelKey(chatID, threadID)
 }
 
+func (p *Platform) skipUnauthorizedJSONL() bool {
+	if p.groupHistory == nil {
+		return true
+	}
+	p.groupHistory.mu.Lock()
+	defer p.groupHistory.mu.Unlock()
+	return !p.groupHistory.logUnauthorized
+}
+
 // historyViewer identifies one session of this bot in the shared log. Session
 // keys alone are not unique across bots (the same human has the same key in
 // every bot), so they are prefixed with the bot ID.
@@ -512,7 +504,7 @@ func (p *Platform) historyViewer(sessionKey string) string {
 
 // recordGroupHistory logs an inbound msg. origin is the viewer the message
 // was dispatched to, or "" when it did not trigger this bot.
-func (p *Platform) recordGroupHistory(msg *models.Message, scopeKey, origin string) {
+func (p *Platform) recordGroupHistory(msg *models.Message, scopeKey, origin string, skipJSONL bool) {
 	if p.groupHistory == nil || !isGroupChat(msg) || msg.From == nil {
 		return
 	}
@@ -537,6 +529,7 @@ func (p *Platform) recordGroupHistory(msg *models.Message, scopeKey, origin stri
 		senderBot:  msg.From.IsBot,
 		sentAt:     sentAt,
 		text:       text,
+		skipJSONL:  skipJSONL,
 	}, origin, false)
 }
 

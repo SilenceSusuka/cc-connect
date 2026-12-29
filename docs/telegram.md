@@ -130,7 +130,15 @@ token = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz-123456"
 #                                  # Process-wide; first non-empty directory wins. Requires group_chat_history_share.
 #                                  # One file per UTC day: <dir>/<chat_id>/YYYY-MM-DD.jsonl
 #                                  # Lines: op=msg|edit|delete, at-least-once (dedupe by chat_id + msg_id).
-# group_history_log_chats = []     # chat IDs as strings; empty = every group this process records
+#                                  # Async bounded writer (1000 lines); drops + WARN ≤1/min when full.
+#                                  # On Windows, pre-create the directory with a restrictive ACL —
+#                                  # file mode bits do not restrict access.
+# group_history_log_chats = []     # chat IDs as strings; empty = every group this process records.
+#                                  # Always set this in production so logging cannot span every group.
+# group_history_log_retention = "7d"
+# group_history_log_max_mb = 200
+# group_history_log_redact = true
+# group_history_log_unauthorized = false
 
 # Optional proxy for Telegram Bot API access.
 # Supports URLs like:
