@@ -110,6 +110,30 @@ func resolveLogMaxSize(flagValue string) (int64, logSizeSource) {
 	return int64(daemon.DefaultLogMaxSize), logSizeSourceDefault
 }
 
+func webhookOptions(cfg config.WebhookConfig) core.WebhookOptions {
+	callers := make([]core.WebhookCaller, 0, len(cfg.Callers))
+	for _, c := range cfg.Callers {
+		callers = append(callers, core.WebhookCaller{
+			Name:        c.Name,
+			Token:       c.Token,
+			Projects:    c.Projects,
+			SessionKeys: c.SessionKeys,
+			AllowExec:   c.AllowExec != nil && *c.AllowExec,
+			HMACSecret:  c.HMACSecret,
+		})
+	}
+	return core.WebhookOptions{
+		Listen:     cfg.Listen,
+		Port:       cfg.Port,
+		Token:      cfg.Token,
+		Path:       cfg.Path,
+		AllowExec:  cfg.AllowExec != nil && *cfg.AllowExec,
+		QueueSize:  cfg.QueueSize,
+		RatePerMin: cfg.RatePerMin,
+		Callers:    callers,
+	}
+}
+
 // preScanLogMaxSizeFlag returns the value passed via --log-max-size before
 // flag.Parse() runs, so the rotating-writer setup can honour the flag too.
 // Returns "" if the flag is absent. Both "--log-max-size VALUE" and
@@ -1154,19 +1178,14 @@ func main() {
 	// Start webhook server if enabled
 	var webhookSrv *core.WebhookServer
 	if cfg.Webhook.Enabled != nil && *cfg.Webhook.Enabled {
-		port := cfg.Webhook.Port
-		if port <= 0 {
-			port = 9111
-		}
-		path := cfg.Webhook.Path
-		if path == "" {
-			path = "/hook"
-		}
-		webhookSrv = core.NewWebhookServer(port, cfg.Webhook.Token, path)
+		webhookSrv = core.NewWebhookServer(webhookOptions(cfg.Webhook))
 		for i, e := range engines {
 			webhookSrv.RegisterEngine(cfg.Projects[i].Name, e)
 		}
-		webhookSrv.Start()
+		if err := webhookSrv.Start(); err != nil {
+			webhookSrv.Stop()
+			webhookSrv = nil
+		}
 	}
 
 	// Start management API server if enabled

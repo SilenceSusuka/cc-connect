@@ -3969,3 +3969,71 @@ func TestLoad_ProjectPermissionReview(t *testing.T) {
 		})
 	}
 }
+
+func TestWebhookConfig_ParseCallersAndOptions(t *testing.T) {
+	path := writeConfigFixture(t, `
+[webhook]
+enabled = true
+listen = "0.0.0.0"
+port = 9112
+token = "legacy-token"
+path = "/hooks"
+allow_exec = true
+queue_size = 10
+rate_per_min = 30
+
+[[webhook.callers]]
+name = "ci"
+token = "ci-token"
+projects = ["demo"]
+session_keys = ["telegram:*"]
+allow_exec = true
+hmac_secret = "hmac-secret"
+`+baseConfigTOML)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	wh := cfg.Webhook
+	if wh.Enabled == nil || !*wh.Enabled {
+		t.Fatal("expected webhook.enabled = true")
+	}
+	if wh.Listen != "0.0.0.0" {
+		t.Errorf("Listen = %q, want 0.0.0.0", wh.Listen)
+	}
+	if wh.Port != 9112 {
+		t.Errorf("Port = %d, want 9112", wh.Port)
+	}
+	if wh.Token != "legacy-token" {
+		t.Errorf("Token = %q", wh.Token)
+	}
+	if wh.Path != "/hooks" {
+		t.Errorf("Path = %q", wh.Path)
+	}
+	if wh.AllowExec == nil || !*wh.AllowExec {
+		t.Fatal("expected allow_exec = true")
+	}
+	if wh.QueueSize != 10 {
+		t.Errorf("QueueSize = %d, want 10", wh.QueueSize)
+	}
+	if wh.RatePerMin != 30 {
+		t.Errorf("RatePerMin = %d, want 30", wh.RatePerMin)
+	}
+	if len(wh.Callers) != 1 {
+		t.Fatalf("Callers len = %d, want 1", len(wh.Callers))
+	}
+	c := wh.Callers[0]
+	if c.Name != "ci" || c.Token != "ci-token" || c.HMACSecret != "hmac-secret" {
+		t.Errorf("caller = %#v", c)
+	}
+	if len(c.Projects) != 1 || c.Projects[0] != "demo" {
+		t.Errorf("projects = %#v", c.Projects)
+	}
+	if len(c.SessionKeys) != 1 || c.SessionKeys[0] != "telegram:*" {
+		t.Errorf("session_keys = %#v", c.SessionKeys)
+	}
+	if c.AllowExec == nil || !*c.AllowExec {
+		t.Fatal("expected caller allow_exec = true")
+	}
+}
