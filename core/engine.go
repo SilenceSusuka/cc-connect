@@ -5599,6 +5599,44 @@ func (r interactiveTurnResult) reason() string {
 	}
 }
 
+// turnResultSlot holds the terminal result of one originating turn. The event
+// loop may continue into later queued messages; webhook jobs must not inherit
+// those later turns' outcomes.
+type turnResultSlot struct {
+	result    interactiveTurnResult
+	recorded  bool
+	finalized bool
+}
+
+func (s *turnResultSlot) record(r interactiveTurnResult) {
+	if s == nil || s.finalized {
+		return
+	}
+	if s.recorded && s.result != turnResultOK {
+		return
+	}
+	s.result = r
+	s.recorded = true
+}
+
+func (s *turnResultSlot) finalize() {
+	if s == nil || s.finalized {
+		return
+	}
+	if !s.recorded {
+		s.result = turnResultOK
+		s.recorded = true
+	}
+	s.finalized = true
+}
+
+func (s *turnResultSlot) value() interactiveTurnResult {
+	if s == nil || !s.recorded {
+		return turnResultOK
+	}
+	return s.result
+}
+
 // processInteractiveMessageWith is the core interactive processing loop.
 // It accepts an explicit agent, interactiveKey (for the interactiveStates map),
 // and workspaceDir so that multi-workspace mode can route to per-workspace agents.
@@ -5856,14 +5894,8 @@ func (e *Engine) processInteractiveMessageWithResult(p Platform, msg *Message, s
 	}()
 
 	result = e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, lockGen)
-	switch {
-	case result == turnResultDeliveryFailed:
-		// Keep: a delivered-failed reply must not be auto-retried as success.
-	case e.ctx.Err() != nil:
-		result = turnResultRetryable
-	case result == turnResultOK && (state.isStopped() || state.userStopped()):
-		result = turnResultCancelled
-	}
+	// processInteractiveEvents returns the originating turn's result. Later
+	// queued turns (and a shutdown that races the unwind) must not rewrite it.
 	e.settleLaneAfterTurn(state, sessions)
 	if elapsed := time.Since(sendStart); elapsed >= slowAgentSend {
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
@@ -7810,13 +7842,27 @@ func (e *Engine) agentErrorReply(err error) (string, string) {
 }
 
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) (result interactiveTurnResult) {
+	originating := &turnResultSlot{}
+	current := originating
 	setTurnResult := func(r interactiveTurnResult) {
 		if r != turnResultDeliveryFailed && e.ctx.Err() != nil {
-			result = turnResultRetryable
-			return
+			r = turnResultRetryable
 		}
+		current.record(r)
 		result = r
 	}
+	defer func() {
+		if !originating.finalized {
+			if originating.value() == turnResultOK && (state.isStopped() || state.userStopped()) {
+				originating.record(turnResultCancelled)
+			}
+			if originating.value() == turnResultOK && e.ctx.Err() != nil {
+				originating.record(turnResultRetryable)
+			}
+		}
+		originating.finalize()
+		result = originating.value()
+	}()
 	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
 	taskSessionKey := state.currentTaskSessionKey
@@ -8970,6 +9016,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			phase := TaskCompleted
 			if event.Error != nil {
 				phase = TaskFailed
+				setTurnResult(turnResultFailed)
 			}
 			e.taskStatuses.Transition(taskSessionKey, msgID, phase)
 			deliveryOutcome := DeliveryDelivered
@@ -9079,13 +9126,18 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					fullResponse = strings.Join(textParts, "")
 				}
 			}
-			if fullResponse == "" {
-				state.mu.Lock()
-				cancelled := state.turnCancelled
+			state.mu.Lock()
+			cancelled := state.turnCancelled
+			if cancelled {
 				state.turnCancelled = false // read-and-clear
-				stopped := state.stopped
-				silentEmpty := state.silentEmpty
-				state.mu.Unlock()
+			}
+			stopped := state.stopped
+			silentEmpty := state.silentEmpty
+			state.mu.Unlock()
+			if cancelled {
+				setTurnResult(turnResultCancelled)
+			}
+			if fullResponse == "" {
 				if cancelled || stopped || silentEmpty {
 					// User-aborted/cancelled mid-turn with no agent output: stay silent —
 					// the /stop ack already told the user. Reuses the NO_REPLY
@@ -9362,6 +9414,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 									} else {
 										recordDelivery(deliveryOutcomeForSend(err))
 									}
+									if deliveryOutcomeForSend(err) == DeliveryFailed {
+										setTurnResult(turnResultDeliveryFailed)
+									}
 									return
 								}
 							}
@@ -9593,8 +9648,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if pendingSend != nil {
 						select {
 						case err := <-pendingSend:
+							pendingSend = nil
 							if err != nil {
 								slog.Debug("async send error before compress", "error", err)
+								setTurnResult(turnResultDeliveryFailed)
 							}
 						case <-e.ctx.Done():
 							return
@@ -9616,12 +9673,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 
 					// Run compress inline while the session is still locked.
+					current.finalize()
 					e.runCompress(state, session, sessions, sessionKey, state.platform, state.replyCtx, true, lockGen, nil, "", "")
 					return
 				}
 			}
 
 			if e.dropQueueForUncertainSteer(state) {
+				current.finalize()
 				return
 			}
 
@@ -9643,6 +9702,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			if len(state.pendingMessages) > 0 && !agentSession.Alive() {
 				state.mu.Unlock()
+				current.finalize()
 				// Let the outer drain classify and restart unsent work.
 				return
 			}
@@ -9673,6 +9733,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				taskSessionKey = queued.msgSessionKey
 				e.taskStatuses.Transition(taskSessionKey, queued.messageID, TaskRunning)
 
+				if pendingSend != nil {
+					select {
+					case err := <-pendingSend:
+						pendingSend = nil
+						if err != nil {
+							slog.Debug("async send error before queued turn", "error", err)
+							setTurnResult(turnResultDeliveryFailed)
+						}
+					case <-e.ctx.Done():
+						return
+					}
+				}
+				current.finalize()
+				current = &turnResultSlot{}
+				result = turnResultOK
+
 				if !e.waitBusyInputAccepted(state, queued) {
 					return
 				}
@@ -9694,17 +9770,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// stale leftovers (e.g. a deferred EventError from cmd.Wait()).
 				if !queued.alreadySent {
 					drainEvents(agentSession.Events())
-				}
-
-				if pendingSend != nil {
-					select {
-					case err := <-pendingSend:
-						if err != nil {
-							slog.Debug("async send error before queued turn", "error", err)
-						}
-					case <-e.ctx.Done():
-						return
-					}
 				}
 
 				queuedPrompt := queued.content
@@ -9841,13 +9906,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if pendingSend != nil {
 				select {
 				case err := <-pendingSend:
+					pendingSend = nil
 					if err != nil {
 						slog.Debug("async send error after EventResult", "error", err)
+						setTurnResult(turnResultDeliveryFailed)
 					}
 				case <-e.ctx.Done():
 					return
 				}
 			}
+			current.finalize()
 
 			// Add a "done" reaction after the final answer when supported. Skip
 			// silent turns, rich card mode, and background lanes (they must stay

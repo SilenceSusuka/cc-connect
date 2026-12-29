@@ -27,13 +27,18 @@ type groupHistoryLogFile struct {
 	size int64
 }
 
+const groupHistorySecretKey = `(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|authorization)`
+
 var (
-	reGroupHistoryBotToken = regexp.MustCompile(`\d{8,10}:[A-Za-z0-9_-]{35}`)
-	reGroupHistoryAPIKey   = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]+|ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|hf_[A-Za-z0-9]+|xox[bpas]-[A-Za-z0-9-]+)`)
-	reGroupHistoryBearer   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-+=/]+`)
-	reGroupHistoryPEM      = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`)
-	reGroupHistorySecret   = regexp.MustCompile(`(?i)(\b(?:password|token|key|secret)\s*=\s*)[^\s&"'<>]+`)
-	reGroupHistoryUserinfo = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+@)`)
+	reGroupHistoryBotToken           = regexp.MustCompile(`\d{8,10}:[A-Za-z0-9_-]{35}`)
+	reGroupHistoryAPIKey             = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]+|ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|hf_[A-Za-z0-9]+|xox[bpas]-[A-Za-z0-9-]+)`)
+	reGroupHistoryBearer             = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-+=/]+`)
+	reGroupHistoryPEM                = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`)
+	reGroupHistoryJSONSecret         = regexp.MustCompile(`(?i)("(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|authorization)"\s*:\s*)"(?:\\.|[^"\\])*"`)
+	reGroupHistoryQuotedSecretDouble = regexp.MustCompile(`(?i)(\b` + groupHistorySecretKey + `\s*[=:]\s*")(?:\\.|[^"\\])*"`)
+	reGroupHistoryQuotedSecretSingle = regexp.MustCompile(`(?i)(\b` + groupHistorySecretKey + `\s*[=:]\s*')(?:\\.|[^'\\])*'`)
+	reGroupHistorySecret             = regexp.MustCompile(`(?i)(\b(?:password|passwd|token|key|secret|api[_-]?key|access[_-]?key|private[_-]?key|authorization)\s*[=:]\s*)[^\s&"'<>]+`)
+	reGroupHistoryUserinfo           = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+@)`)
 )
 
 func redactGroupHistoryText(s string) string {
@@ -44,6 +49,9 @@ func redactGroupHistoryText(s string) string {
 	s = reGroupHistoryBotToken.ReplaceAllString(s, "[REDACTED]")
 	s = reGroupHistoryAPIKey.ReplaceAllString(s, "[REDACTED]")
 	s = reGroupHistoryBearer.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = reGroupHistoryJSONSecret.ReplaceAllString(s, `${1}"[REDACTED]"`)
+	s = reGroupHistoryQuotedSecretDouble.ReplaceAllString(s, `${1}[REDACTED]"`)
+	s = reGroupHistoryQuotedSecretSingle.ReplaceAllString(s, `${1}[REDACTED]'`)
 	s = reGroupHistorySecret.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reGroupHistoryUserinfo.ReplaceAllString(s, "${1}[REDACTED]@")
 	return s

@@ -628,17 +628,56 @@ func TestRedactGroupHistoryText(t *testing.T) {
 		"xoxb-1234-abcd",
 		"Authorization: Bearer abc.def-ghi",
 		"password=hunter2 token=xyz key=abc secret=shh",
+		`password="quoted-pass" token='quoted-tok'`,
+		`{"api_key":"json-api-key","access_key":"json-access","private_key":"json-priv","authorization":"json-auth","passwd":"json-passwd"}`,
 		"https://user:pass@example.com/x",
 		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
 	}, "\n")
 	out := redactGroupHistoryText(in)
-	for _, leak := range []string{botTok, "sk-ant-api03-secretvalue", "ghp_abcdefghijklmnop", "github_pat_abcDEF123", "hf_abc123xyz", "xoxb-1234-abcd", "abc.def-ghi", "hunter2", "user:pass@"} {
+	for _, leak := range []string{
+		botTok, "sk-ant-api03-secretvalue", "ghp_abcdefghijklmnop", "github_pat_abcDEF123",
+		"hf_abc123xyz", "xoxb-1234-abcd", "abc.def-ghi", "hunter2", "user:pass@",
+		"quoted-pass", "quoted-tok", "json-api-key", "json-access", "json-priv", "json-auth", "json-passwd",
+	} {
 		if strings.Contains(out, leak) {
 			t.Errorf("leaked %q in %q", leak, out)
 		}
 	}
 	if !strings.Contains(out, "[REDACTED]") {
 		t.Fatalf("expected [REDACTED], got %q", out)
+	}
+}
+
+func TestRedactGroupHistoryText_QuotedAndJSONSecrets(t *testing.T) {
+	in := strings.Join([]string{
+		`password="hunter2"`,
+		`passwd='s3cret'`,
+		`token: "tok-value"`,
+		`api_key="ak-live"`,
+		`{"access_key": "AKIA123", "private_key": "pk-xyz", "authorization": "Bearer abc"}`,
+	}, "\n")
+	out := redactGroupHistoryText(in)
+	for _, leak := range []string{"hunter2", "s3cret", "tok-value", "ak-live", "AKIA123", "pk-xyz", "Bearer abc"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("leaked %q in %q", leak, out)
+		}
+	}
+}
+
+func TestGroupHistoryJSONLRedactsBeforeTruncate(t *testing.T) {
+	dir := t.TempDir()
+	p, _ := newHistoryPlatform(t, map[string]any{"group_history_log_dir": dir})
+	secret := strings.Repeat("S", 8100)
+	p.handleMessage(context.Background(), groupMsg(alice, `"password": "`+secret+`"`))
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	if len(lines) != 1 {
+		t.Fatalf("lines = %#v", lines)
+	}
+	if strings.Contains(lines[0].Text, secret[:32]) {
+		t.Fatalf("truncate-before-redact leaked password value: %q", lines[0].Text)
+	}
+	if !strings.Contains(lines[0].Text, "[REDACTED]") {
+		t.Fatalf("expected redaction before truncate, got %q", lines[0].Text)
 	}
 }
 

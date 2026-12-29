@@ -46,6 +46,7 @@ const (
 	groupHistoryLogQueueSize        = 1000
 	defaultGroupHistoryLogMaxMB     = 200
 	defaultGroupHistoryLogRetention = 7 * 24 * time.Hour
+	groupHistoryLogStopTimeout      = 3 * time.Second
 )
 
 type groupHistoryEntry struct {
@@ -195,7 +196,19 @@ func stopGroupHistoryStore(s *groupHistoryStore) {
 			close(s.logStop)
 		}
 	})
-	s.logWG.Wait()
+	done := make(chan struct{})
+	go func() {
+		s.logWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(groupHistoryLogStopTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		slog.Warn("telegram: group history log writer did not drain in time",
+			"timeout", groupHistoryLogStopTimeout)
+	}
 }
 
 func (s *groupHistoryStore) scope(key string) *groupHistoryScope {
@@ -228,7 +241,11 @@ func (s *groupHistoryStore) remember(scopeKey string, e groupHistoryEntry, origi
 	if s == nil || scopeKey == "" || strings.TrimSpace(e.text) == "" {
 		return
 	}
-	logText := truncateRunes(e.text, groupHistoryLogMaxRunes)
+	logText := e.text
+	if s.logRedact {
+		logText = redactGroupHistoryText(logText)
+	}
+	logText = truncateRunes(logText, groupHistoryLogMaxRunes)
 	e.text = truncateGroupHistoryText(e.text)
 
 	s.mu.Lock()
