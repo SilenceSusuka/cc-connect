@@ -1222,7 +1222,7 @@ Shell 配置适用于 cc-connect 中所有命令执行路径：
 - **`/shell` 命令** — 聊天中的交互式 shell 命令
 - **Cron exec 任务** — `[[cron]]` 中 `exec` 字段的定时任务
 - **Hooks** — `[[hooks]]` 中 `type = "command"` 的钩子
-- **Webhook exec** — webhook 请求中 `exec` 字段的命令（需设置 `[webhook] allow_exec = true`，默认关闭）
+- **Webhook exec** — webhook 请求中 `exec` 字段的命令（需设置 `[webhook] allow_exec = true`，默认关闭；旧版单 `token` 调用方永远不能 exec）
 
 ---
 

@@ -203,15 +203,17 @@ func (c BackgroundConfig) Resolve() (enabled bool, maxTasks int) {
 
 // WebhookConfig controls the external HTTP webhook endpoint.
 type WebhookConfig struct {
-	Enabled    *bool                 `toml:"enabled"`                // default false
-	Listen     string                `toml:"listen,omitempty"`       // bind address; default "127.0.0.1"
-	Port       int                   `toml:"port,omitempty"`         // listen port; default 9111
-	Token      string                `toml:"token,omitempty"`        // shared secret; required unless [[webhook.callers]] set tokens
-	Path       string                `toml:"path,omitempty"`         // URL path prefix; default "/hook"
-	AllowExec  *bool                 `toml:"allow_exec,omitempty"`   // allow exec payloads; default false
-	QueueSize  int                   `toml:"queue_size,omitempty"`   // per-session busy queue; default 20
-	RatePerMin int                   `toml:"rate_per_min,omitempty"` // per-caller requests per minute; default 60
-	Callers    []WebhookCallerConfig `toml:"callers,omitempty"`
+	Enabled     *bool                 `toml:"enabled"`                // default false
+	Listen      string                `toml:"listen,omitempty"`       // bind address; default "127.0.0.1"
+	Port        int                   `toml:"port,omitempty"`         // listen port; default 9111
+	Token       string                `toml:"token,omitempty"`        // shared secret; required unless [[webhook.callers]] set tokens
+	Path        string                `toml:"path,omitempty"`         // URL path prefix; default "/hook"
+	AllowExec   *bool                 `toml:"allow_exec,omitempty"`   // allow exec payloads; default false
+	QueueSize   int                   `toml:"queue_size,omitempty"`   // per-session busy queue; default 20
+	RatePerMin  int                   `toml:"rate_per_min,omitempty"` // per-caller requests per minute; default 60
+	QueueDir    string                `toml:"queue_dir,omitempty"`    // persistent prompt queue; default <data_dir>/webhook-queue
+	LegacyToken *bool                 `toml:"legacy_token,omitempty"` // accept the single token caller; default true
+	Callers     []WebhookCallerConfig `toml:"callers,omitempty"`
 }
 
 // WebhookCallerConfig is one named webhook credential with optional scope.
