@@ -17,6 +17,45 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestLocalListenAddr(t *testing.T) {
+	if got := localListenAddr("", 9810); got != "127.0.0.1:9810" {
+		t.Fatalf("empty host = %q", got)
+	}
+	if got := localListenAddr("  ", 9820); got != "127.0.0.1:9820" {
+		t.Fatalf("blank host = %q", got)
+	}
+	if got := localListenAddr("0.0.0.0", 9810); got != "0.0.0.0:9810" {
+		t.Fatalf("explicit = %q", got)
+	}
+}
+
+func TestBridgeServerDefaultListenIsLoopback(t *testing.T) {
+	bs := NewBridgeServer(9810, "test-token", "/bridge/ws", nil)
+	if got, want := bs.addr(), "127.0.0.1:9810"; got != want {
+		t.Fatalf("addr = %q, want %q", got, want)
+	}
+	bs.port = 0
+	if err := bs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bs.Stop)
+	if bs.server == nil || !strings.HasPrefix(bs.server.Addr, "127.0.0.1:") {
+		t.Fatalf("Start bind addr = %q, want 127.0.0.1", bs.server.Addr)
+	}
+}
+
+func TestBridgeServerSetListenHonored(t *testing.T) {
+	bs := NewBridgeServer(9810, "test-token", "/bridge/ws", nil)
+	bs.SetListen("0.0.0.0")
+	if got, want := bs.addr(), "0.0.0.0:9810"; got != want {
+		t.Fatalf("addr = %q, want %q", got, want)
+	}
+	bs.SetListen("")
+	if got, want := bs.addr(), "0.0.0.0:9810"; got != want {
+		t.Fatalf("empty SetListen should keep override, got %q", got)
+	}
+}
+
 func TestBridgeServerStart_PortInUseReturnsError(t *testing.T) {
 	occupied, err := net.Listen("tcp", ":0")
 	if err != nil {

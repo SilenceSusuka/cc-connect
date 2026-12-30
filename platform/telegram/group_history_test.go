@@ -744,6 +744,103 @@ func TestGroupHistoryJSONLUnauthorizedWhenEnabled(t *testing.T) {
 	}
 }
 
+// Two bots share one store. The same group message can arrive first at a bot
+// whose allow_from rejects the sender (skipJSONL) and later at one that
+// authorizes them. Exactly one JSONL line must be written, never zero, never two.
+func TestGroupHistoryJSONLUnauthorizedThenAuthorizedWritesOnce(t *testing.T) {
+	dir := t.TempDir()
+	denied, _ := newHistoryPlatform(t, map[string]any{
+		"group_history_log_dir": dir,
+		"allow_from":            "8,9",
+	})
+	allowed, _ := newHistoryBot(t, map[string]any{"allow_from": "7,8,9"}, 43, "searchbot")
+	alsoAllowed, _ := newHistoryBot(t, map[string]any{"allow_from": "7"}, 44, "thirdbot")
+	ctx := context.Background()
+	m := groupMsg(alice, "hello both")
+	denied.handleMessage(ctx, m)
+	if lines := readGroupHistoryJSONL(t, dir, testGroupID); len(lines) != 0 {
+		t.Fatalf("unauthorized-first must not write yet, got %#v", lines)
+	}
+	allowed.handleMessage(ctx, m)
+	alsoAllowed.handleMessage(ctx, m)
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	if len(lines) != 1 {
+		t.Fatalf("unauthorized then authorized should write exactly one jsonl line, got %d %#v", len(lines), lines)
+	}
+	if lines[0].Op != "msg" || lines[0].MsgID != m.ID || !strings.Contains(lines[0].Text, "hello both") {
+		t.Fatalf("line = %#v", lines[0])
+	}
+}
+
+func TestGroupHistoryJSONLAuthorizedThenUnauthorizedWritesOnce(t *testing.T) {
+	dir := t.TempDir()
+	allowed, _ := newHistoryPlatform(t, map[string]any{
+		"group_history_log_dir": dir,
+		"allow_from":            "7,8,9",
+	})
+	denied, _ := newHistoryBot(t, map[string]any{"allow_from": "8,9"}, 43, "searchbot")
+	ctx := context.Background()
+	m := groupMsg(alice, "hello both")
+	allowed.handleMessage(ctx, m)
+	denied.handleMessage(ctx, m)
+	lines := readGroupHistoryJSONL(t, dir, testGroupID)
+	if len(lines) != 1 {
+		t.Fatalf("authorized then unauthorized should write exactly one jsonl line, got %d %#v", len(lines), lines)
+	}
+	if lines[0].Op != "msg" || lines[0].MsgID != m.ID || !strings.Contains(lines[0].Text, "hello both") {
+		t.Fatalf("line = %#v", lines[0])
+	}
+}
+
+func TestGroupHistoryJSONLOnlyUnauthorizedBotsWriteNothing(t *testing.T) {
+	dir := t.TempDir()
+	a, _ := newHistoryPlatform(t, map[string]any{
+		"group_history_log_dir": dir,
+		"allow_from":            "8",
+	})
+	b, _ := newHistoryBot(t, map[string]any{"allow_from": "9"}, 43, "searchbot")
+	ctx := context.Background()
+	m := groupMsg(alice, "secret chatter")
+	a.handleMessage(ctx, m)
+	b.handleMessage(ctx, m)
+	if lines := readGroupHistoryJSONL(t, dir, testGroupID); len(lines) != 0 {
+		t.Fatalf("only unauthorized bots saw it, got %#v", lines)
+	}
+}
+
+func TestBotReplyToUsIsHistoryOnly(t *testing.T) {
+	p, got := newHistoryPlatform(t, nil)
+	ctx := context.Background()
+	m := groupMsg(peerBot, "following up without mentioning you")
+	m.ReplyToMessage = &models.Message{From: &models.User{ID: 42, Username: "mybot"}}
+	p.handleMessage(ctx, m)
+	if len(*got) != 0 {
+		t.Fatalf("bot reply without mention/command must not dispatch, got %d", len(*got))
+	}
+
+	p.handleMessage(ctx, groupMsg(alice, "@mybot what happened?"))
+	if len(*got) != 1 {
+		t.Fatalf("human mention should dispatch, got %d", len(*got))
+	}
+	if !strings.Contains((*got)[0].ExtraContent, "following up without mentioning you") {
+		t.Fatalf("bot reply should be recorded in group history:\n%s", (*got)[0].ExtraContent)
+	}
+}
+
+func TestHumanReplyToBotStillDispatches(t *testing.T) {
+	p, got := newHistoryPlatform(t, nil)
+	ctx := context.Background()
+	m := groupMsg(alice, "yes continue")
+	m.ReplyToMessage = &models.Message{From: &models.User{ID: 42, Username: "mybot"}}
+	p.handleMessage(ctx, m)
+	if len(*got) != 1 {
+		t.Fatalf("human reply to bot should dispatch, got %d", len(*got))
+	}
+	if (*got)[0].Content != "yes continue" {
+		t.Fatalf("content = %q", (*got)[0].Content)
+	}
+}
+
 func TestGroupHistoryLogRetentionDeletesOldDays(t *testing.T) {
 	dir := t.TempDir()
 	chatDir := filepath.Join(dir, strconv.FormatInt(testGroupID, 10))

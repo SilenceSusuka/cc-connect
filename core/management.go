@@ -42,6 +42,7 @@ type ProjectSettingsUpdate struct {
 // ManagementServer provides an HTTP REST API for external management tools
 // (web dashboards, TUI clients, GUI desktop apps, Mac tray apps, etc.).
 type ManagementServer struct {
+	listen      string // bind host; empty = 127.0.0.1
 	port        int
 	token       string
 	corsOrigins []string
@@ -83,12 +84,24 @@ type ManagementServer struct {
 // NewManagementServer creates a new management API server.
 func NewManagementServer(port int, token string, corsOrigins []string) *ManagementServer {
 	return &ManagementServer{
+		listen:      defaultLocalListen,
 		port:        port,
 		token:       token,
 		corsOrigins: corsOrigins,
 		engines:     make(map[string]*Engine),
 		startedAt:   time.Now(),
 	}
+}
+
+// SetListen overrides the bind host. Empty keeps the loopback default.
+func (m *ManagementServer) SetListen(host string) {
+	if h := strings.TrimSpace(host); h != "" {
+		m.listen = h
+	}
+}
+
+func (m *ManagementServer) addr() string {
+	return localListenAddr(m.listen, m.port)
 }
 
 func (m *ManagementServer) RegisterEngine(name string, e *Engine) {
@@ -254,8 +267,9 @@ func (m *ManagementServer) Start() {
 	mux := http.NewServeMux()
 	handler := m.buildHandler(mux)
 
+	addr := m.addr()
 	m.server = &http.Server{
-		Addr:    fmt.Sprintf(":%d", m.port),
+		Addr:    addr,
 		Handler: handler,
 	}
 	go func() {
@@ -263,7 +277,7 @@ func (m *ManagementServer) Start() {
 			slog.Error("management api server error", "error", err)
 		}
 	}()
-	slog.Info("management api started", "port", m.port)
+	slog.Info("management api started", "addr", addr, "port", m.port)
 }
 
 func (m *ManagementServer) buildHandler(mux *http.ServeMux) http.Handler {

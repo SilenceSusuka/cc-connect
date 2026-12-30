@@ -4053,3 +4053,47 @@ hmac_secret = "hmac-secret"
 		t.Fatal("expected caller allow_exec = true")
 	}
 }
+
+func TestBridgeAndManagementListenConfig(t *testing.T) {
+	path := writeConfigFixture(t, `
+[bridge]
+enabled = true
+listen = "0.0.0.0"
+token = "bridge-token"
+[management]
+enabled = true
+listen = "10.1.2.3"
+port = 9821
+token = "mgmt-token"
+`+baseConfigTOML)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if cfg.Bridge.Listen != "0.0.0.0" {
+		t.Errorf("bridge.listen = %q, want 0.0.0.0", cfg.Bridge.Listen)
+	}
+	if cfg.Management.Listen != "10.1.2.3" {
+		t.Errorf("management.listen = %q, want 10.1.2.3", cfg.Management.Listen)
+	}
+
+	path = writeConfigFixture(t, `
+[bridge]
+enabled = true
+token = "bridge-token"
+[management]
+enabled = true
+token = "mgmt-token"
+`+baseConfigTOML)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() unset listen: %v", err)
+	}
+	if cfg.Bridge.Listen != "" {
+		t.Errorf("unset bridge.listen = %q, want empty (core defaults bind host)", cfg.Bridge.Listen)
+	}
+	if cfg.Management.Listen != "" {
+		t.Errorf("unset management.listen = %q, want empty (core defaults bind host)", cfg.Management.Listen)
+	}
+}

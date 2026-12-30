@@ -1389,7 +1389,8 @@ func (p *Platform) dispatchCallbackMessage(msg *core.Message, callbackID, channe
 //   - Command with @thisbot suffix (e.g. /help@thisbot)
 //   - Command without @suffix (broadcast to all bots — accept it)
 //   - Command with @otherbot suffix → reject
-//   - Non-command: accept if bot is @mentioned, message is a reply to bot,
+//   - Non-command: accept if bot is @mentioned, message is a reply to bot
+//     (human senders only; another bot quoting us is history-only),
 //     or text/caption contains a configured wake word (wake_words option)
 func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 	p.mu.RLock()
@@ -1435,10 +1436,12 @@ func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 		return true
 	}
 
-	// Check if replying to a message from this bot
+	// Check if replying to a message from this bot. A peer bot quoting us
+	// without an @mention or command would start a reply loop; humans keep
+	// the current "reply = directed" behavior.
 	if msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil {
 		slog.Debug("telegram: checking reply", "bot_id", self.ID, "reply_from_id", msg.ReplyToMessage.From.ID)
-		if msg.ReplyToMessage.From.ID == self.ID {
+		if msg.ReplyToMessage.From.ID == self.ID && (msg.From == nil || !msg.From.IsBot) {
 			return true
 		}
 	}

@@ -258,7 +258,19 @@ func (s *groupHistoryStore) remember(scopeKey string, e groupHistoryEntry, origi
 			old.origins[origin] = struct{}{}
 		}
 		if !replace || old.text == e.text {
+			// Shared store: an unauthorized bot may remember first with
+			// skipJSONL. When an authorized bot later sees the same message,
+			// write the JSONL line once and clear the flag. Never write twice.
+			writeJSONL := old.skipJSONL && !e.skipJSONL
+			if writeJSONL {
+				old.skipJSONL = false
+				sc.entries[i] = old
+			}
+			logDir, logChats := s.logDir, s.logChats
 			s.mu.Unlock()
+			if writeJSONL {
+				s.writeHistoryLog(logDir, logChats, "msg", old, logText)
+			}
 			return
 		}
 		e.origins, e.sentAt = old.origins, old.sentAt

@@ -18,6 +18,18 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// defaultLocalListen is the bind host for local-only HTTP endpoints
+// (bridge, management) when [bridge]/[management] listen is unset.
+const defaultLocalListen = "127.0.0.1"
+
+func localListenAddr(host string, port int) string {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		h = defaultLocalListen
+	}
+	return net.JoinHostPort(h, strconv.Itoa(port))
+}
+
 // ---------------------------------------------------------------------------
 // BridgeServer — global WebSocket server shared across all engines
 // ---------------------------------------------------------------------------
@@ -26,6 +38,7 @@ import (
 // A single instance is created globally; each project engine receives a
 // lightweight BridgePlatform handle that delegates to this server.
 type BridgeServer struct {
+	listen      string // bind host; empty = 127.0.0.1
 	port        int
 	token       string
 	path        string
@@ -199,6 +212,7 @@ func newBridgeServer(port int, token, path string, corsOrigins []string, insecur
 	}
 
 	return &BridgeServer{
+		listen:      defaultLocalListen,
 		port:        port,
 		token:       token,
 		path:        path,
@@ -209,6 +223,17 @@ func newBridgeServer(port int, token, path string, corsOrigins []string, insecur
 		conns:       make(map[*websocket.Conn]struct{}),
 		engines:     make(map[string]*bridgeEngineRef),
 	}
+}
+
+// SetListen overrides the bind host. Empty keeps the loopback default.
+func (bs *BridgeServer) SetListen(host string) {
+	if h := strings.TrimSpace(host); h != "" {
+		bs.listen = h
+	}
+}
+
+func (bs *BridgeServer) addr() string {
+	return localListenAddr(bs.listen, bs.port)
 }
 
 // NewPlatform creates a BridgePlatform for a specific project engine.
@@ -249,7 +274,7 @@ func (bs *BridgeServer) Start() error {
 		return err
 	}
 
-	addr := fmt.Sprintf(":%d", bs.port)
+	addr := bs.addr()
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		err = fmt.Errorf("bridge: listen on %s: %w", addr, err)

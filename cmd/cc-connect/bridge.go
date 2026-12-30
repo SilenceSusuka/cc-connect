@@ -22,6 +22,7 @@ func startBridge(cfg *config.Config, engines []*core.Engine) (*core.BridgeServer
 	if server == nil {
 		return nil, fmt.Errorf("bridge: token is required (or set insecure=true for local development)")
 	}
+	server.SetListen(bridge.Listen)
 
 	for _, engine := range engines {
 		name := engine.ProjectName()
