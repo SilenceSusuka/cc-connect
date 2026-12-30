@@ -40,6 +40,31 @@ func (a *deadlineAwareModelAgent) sawDeadline() bool {
 	return a.hasDeadline
 }
 
+func TestManagementServerDefaultListenIsLoopback(t *testing.T) {
+	m := NewManagementServer(9820, "tok", nil)
+	if got, want := m.addr(), "127.0.0.1:9820"; got != want {
+		t.Fatalf("addr = %q, want %q", got, want)
+	}
+	m.port = 0
+	m.Start()
+	t.Cleanup(m.Stop)
+	if m.server == nil || m.server.Addr != "127.0.0.1:0" {
+		t.Fatalf("Start bind addr = %v, want 127.0.0.1:0", m.server)
+	}
+}
+
+func TestManagementServerSetListenHonored(t *testing.T) {
+	m := NewManagementServer(9820, "tok", nil)
+	m.SetListen("0.0.0.0")
+	if got, want := m.addr(), "0.0.0.0:9820"; got != want {
+		t.Fatalf("addr = %q, want %q", got, want)
+	}
+	m.SetListen("")
+	if got, want := m.addr(), "0.0.0.0:9820"; got != want {
+		t.Fatalf("empty SetListen should keep override, got %q", got)
+	}
+}
+
 // testManagementServer creates a ManagementServer with a test engine and returns an httptest.Server.
 func testManagementServer(t *testing.T, token string) (*ManagementServer, *httptest.Server, *Engine) {
 	t.Helper()

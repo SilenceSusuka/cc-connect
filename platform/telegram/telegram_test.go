@@ -836,6 +836,69 @@ func TestIsDirectedAtBot(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "human reply to bot still directed",
+			msg: &models.Message{
+				Text: "yes do it",
+				From: &models.User{ID: 7, Username: "alice"},
+				Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup},
+				ReplyToMessage: &models.Message{
+					From: &models.User{ID: 42},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "bot reply to bot without mention",
+			msg: &models.Message{
+				Text: "yes do it",
+				From: &models.User{ID: 99, IsBot: true, Username: "peer_bot"},
+				Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup},
+				ReplyToMessage: &models.Message{
+					From: &models.User{ID: 42},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "bot mention still directed",
+			msg: &models.Message{
+				Text: "hey @mybot do something",
+				From: &models.User{ID: 99, IsBot: true, Username: "peer_bot"},
+				Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup},
+				Entities: []models.MessageEntity{
+					{Type: models.MessageEntityTypeMention, Offset: 4, Length: 6},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "bot command @mybot still directed",
+			msg: &models.Message{
+				Text: "/help@mybot",
+				From: &models.User{ID: 99, IsBot: true, Username: "peer_bot"},
+				Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup},
+				Entities: []models.MessageEntity{
+					{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: 11},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "bot reply with mention still directed",
+			msg: &models.Message{
+				Text: "@mybot following up",
+				From: &models.User{ID: 99, IsBot: true, Username: "peer_bot"},
+				Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup},
+				Entities: []models.MessageEntity{
+					{Type: models.MessageEntityTypeMention, Offset: 0, Length: 6},
+				},
+				ReplyToMessage: &models.Message{
+					From: &models.User{ID: 42},
+				},
+			},
+			want: true,
+		},
+		{
 			name: "plain text not directed",
 			msg: &models.Message{
 				Text: "hello everyone",
