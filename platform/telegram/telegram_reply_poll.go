@@ -65,11 +65,34 @@ func normalizeTelegramReplyBatch(raw []byte) []byte {
 }
 
 func normalizeTelegramReply(raw json.RawMessage) json.RawMessage {
-	var update, message, original, quote map[string]json.RawMessage
-	if json.Unmarshal(raw, &update) != nil || json.Unmarshal(update["message"], &message) != nil {
+	var update map[string]json.RawMessage
+	if json.Unmarshal(raw, &update) != nil {
 		return nil
 	}
 	changed := false
+	for _, key := range []string{"message", "edited_message"} {
+		if len(update[key]) == 0 {
+			continue
+		}
+		var message map[string]json.RawMessage
+		if json.Unmarshal(update[key], &message) != nil {
+			continue
+		}
+		if normalizeTelegramReplyMessage(message) {
+			update[key], _ = json.Marshal(message)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	normalized, _ := json.Marshal(update)
+	return normalized
+}
+
+func normalizeTelegramReplyMessage(message map[string]json.RawMessage) bool {
+	changed := false
+	var original, quote map[string]json.RawMessage
 	if json.Unmarshal(message["reply_to_message"], &original) == nil && len(original["rich_message"]) > 0 {
 		text, limited := telegramRichReplyText(original["rich_message"], true)
 		text = truncateTelegramReply(text, limited)
@@ -118,12 +141,7 @@ func normalizeTelegramReply(raw json.RawMessage) json.RawMessage {
 		message["quote"], _ = json.Marshal(quote)
 		changed = true
 	}
-	if !changed {
-		return nil
-	}
-	update["message"], _ = json.Marshal(message)
-	normalized, _ := json.Marshal(update)
-	return normalized
+	return changed
 }
 
 func logTelegramBotError(err error, token string) {

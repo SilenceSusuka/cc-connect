@@ -451,6 +451,9 @@ func groupHistoryText(msg *models.Message) string {
 	if body == "" {
 		body = msg.Caption
 	}
+	if body == "" {
+		body = inboundRichPlainText(msg)
+	}
 	body = strings.TrimSpace(body)
 	if r := msg.ReplyToMessage; r != nil && r.From != nil {
 		prefix := "(reply to " + telegramSenderName(r.From) + ") "
