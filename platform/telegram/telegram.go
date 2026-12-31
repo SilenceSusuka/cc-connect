@@ -560,13 +560,20 @@ func (p *Platform) processUpdate(ctx context.Context, update *models.Update) {
 		return
 	}
 
-	if update.Message == nil {
+	if update.Message != nil {
+		p.handleMessage(ctx, update.Message)
 		return
 	}
-	p.handleMessage(ctx, update.Message)
+	// Cheap: hydrate edited rich_message onto Text/Entities so later reads
+	// (quotes, history) see the same flattened content. Edits still do not
+	// start a new turn.
+	hydrateInboundRichMessage(update.EditedMessage)
 }
 
 func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
+	// sendRichMessage deliveries omit text/entities; flatten rich_message first
+	// so command detection, @mentions, wake words, and group history all see it.
+	hydrateInboundRichMessage(msg)
 	// Telegram retains updates while the bot is offline, so their timestamps
 	// can predate this process. Message IDs are deduplicated by the engine.
 	if p.offlineMessageMaxAge > 0 && msg.Date > 0 && time.Since(time.Unix(int64(msg.Date), 0)) > p.offlineMessageMaxAge {
@@ -1419,17 +1426,24 @@ func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 		return true // /cmd without @suffix — accept
 	}
 
-	// Non-command: check @mention
+	// Non-command: check @mention (classic entities and sendRichMessage blocks)
 	if msg.Entities != nil {
 		for _, e := range msg.Entities {
 			if e.Type == models.MessageEntityTypeMention {
 				mention := extractEntityText(msg.Text, e.Offset, e.Length)
-				slog.Debug("telegram: checking mention", "bot", botName, "mention_len", len(mention), "match", strings.EqualFold(mention, "@"+botName))
-				if strings.EqualFold(mention, "@"+botName) {
+				match := mentionTargetsBot(mention, botName)
+				slog.Debug("telegram: checking mention", "bot", botName, "mention_len", len(mention), "match", match)
+				if match {
 					return true
 				}
 			}
+			if e.Type == models.MessageEntityTypeTextMention && e.User != nil && e.User.ID == self.ID {
+				return true
+			}
 		}
+	}
+	if inboundRichDirectedAt(msg, self) {
+		return true
 	}
 
 	if p.containsWakeWord(msg.Text) {
@@ -1451,9 +1465,12 @@ func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 		for _, e := range msg.CaptionEntities {
 			if e.Type == models.MessageEntityTypeMention {
 				mention := extractEntityText(msg.Caption, e.Offset, e.Length)
-				if strings.EqualFold(mention, "@"+botName) {
+				if mentionTargetsBot(mention, botName) {
 					return true
 				}
+			}
+			if e.Type == models.MessageEntityTypeTextMention && e.User != nil && e.User.ID == self.ID {
+				return true
 			}
 		}
 	}
